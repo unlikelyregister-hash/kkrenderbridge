@@ -731,8 +731,8 @@ def load_female_base_card(card_path: str) -> bool:
             ↓
         Verify loaded
 
-    The normal path uses known coordinates — no AI/vision is used for
-    navigation.  AI/screenshot recovery may be added later as a fallback.
+    The normal path uses known coordinates — no AI image recognition or
+    screenshot analysis is used for navigation.
 
     Args:
         card_path: Absolute path to a .png female character card.
@@ -753,10 +753,9 @@ def load_female_base_card(card_path: str) -> bool:
     card = Path(card_path)
 
     # ── Validate inputs ────────────────────────────────────────────────────
-    # Check gender FIRST (before existence) so male cards are rejected
-    # even if the file doesn't exist on this machine.
-    path_str = card_path.lower()
-    if "female" not in path_str:
+    # Check gender FIRST so male cards are rejected even if the file
+    # doesn't exist on this machine.
+    if "female" not in card_path.lower():
         raise ValueError(
             f"Only female cards are supported in this workflow. "
             f"The path does not appear to be a female card: {card_path}\n"
@@ -765,11 +764,12 @@ def load_female_base_card(card_path: str) -> bool:
 
     card = Path(card_path)
 
-    if not card.exists():
-        raise ValueError(f"Card file not found: {card_path}")
-
+    # Check extension before existence — gives a more useful error.
     if card.suffix.lower() != ".png":
         raise ValueError(f"Card must be a .png file, got: {card_path}")
+
+    if not card.exists():
+        raise ValueError(f"Card file not found: {card_path}")
     print(f"\n{'='*60}")
     print(f"  Load Female Base Card")
     print(f"{'='*60}")
