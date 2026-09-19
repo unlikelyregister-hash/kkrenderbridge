@@ -56,6 +56,9 @@ sys.path.insert(0, str(WORKSPACE))
 
 from kkloader import KoikatuCharaData
 
+# Delegated to card_builder.py — canonical implementations
+import card_builder
+
 # ── CLI Arguments ────────────────────────────────────────────────────────────
 
 def parse_args() -> argparse.Namespace:
@@ -209,341 +212,7 @@ EXAMPLES:
     return args
 
 
-# ── Card Building (reuse card_builder.py logic) ──────────────────────────────
-
-def extract_look_traits(card: KoikatuCharaData) -> Dict[str, Any]:
-    """Extract look traits from a card.
-
-    Extracts both surface traits (colors) AND structural traits (hair kind,
-    hair part IDs, eye pupil ID, skin IDs) so the look can be fully reproduced.
-    """
-    custom = card.Custom.data
-    hair = custom["hair"]
-    face = custom["face"]
-    body = custom["body"]
-
-    # --- Hair parts with full data ---
-    hair_parts = []
-    for part in hair.get("parts", []):
-        if part and part.get("id", 0) != 0:
-            hair_parts.append({
-                "id": part["id"],
-                "baseColor": list(part.get("baseColor", [1.0, 1.0, 1.0, 1.0])),
-                "startColor": list(part.get("startColor", [1.0, 1.0, 1.0, 1.0])),
-                "endColor": list(part.get("endColor", [1.0, 1.0, 1.0, 1.0])),
-            })
-
-    # Average hair color across parts (for backward compat)
-    hair_colors = [p["baseColor"][:3] for p in hair_parts]
-    hair_color = (
-        [sum(c) / len(c) for c in zip(*hair_colors)] if hair_colors else [1.0, 1.0, 1.0]
-    )
-
-    # Eye pupil
-    pupil = face.get("pupil", [])
-    eye_color = [1.0, 1.0, 1.0]
-    eye_id = 0
-    if pupil:
-        bc = pupil[0].get("baseColor")
-        if bc:
-            eye_color = list(bc[:3])
-        eye_id = pupil[0].get("id", 0)
-
-    skin_main = list(face.get("skinMainColor", body.get("skinMainColor", [1.0, 1.0, 1.0, 1.0]))[:3])
-    skin_sub = list(face.get("skinSubColor", body.get("skinSubColor", [1.0, 1.0, 1.0, 1.0]))[:3])
-
-    return {
-        "hair_color": hair_color,
-        "hair_kind": hair.get("kind", 0),
-        "hair_parts": hair_parts,
-        "eye_color": eye_color,
-        "eye_id": eye_id,
-        "skin_main_color": skin_main,
-        "skin_sub_color": skin_sub,
-        "hair_part_ids": [p.get("id", 0) for p in hair.get("parts", [])],
-        "face_skin_id": face.get("skinId", 0),
-        "body_skin_id": body.get("skinId", 0),
-    }
-
-
-def merge_look_traits(traits_list: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Merge multiple look trait sets by averaging RGB values."""
-    if not traits_list:
-        return {}
-    if len(traits_list) == 1:
-        return traits_list[0]
-
-    import numpy as np
-
-    def avg_rgb(key: str) -> List[float]:
-        vals = [t[key] for t in traits_list if key in t and len(t[key]) >= 3]
-        if not vals:
-            return [1.0, 1.0, 1.0]
-        arr = np.array(vals, dtype=np.float64)
-        return arr.mean(axis=0).tolist()[:3]
-
-    return {
-        "hair_color": avg_rgb("hair_color"),
-        "eye_color": avg_rgb("eye_color"),
-        "skin_main_color": avg_rgb("skin_main_color"),
-        "skin_sub_color": avg_rgb("skin_sub_color"),
-        "hair_kind": traits_list[0].get("hair_kind", 0),
-        "hair_parts": traits_list[0].get("hair_parts", []),
-        "hair_part_ids": traits_list[0].get("hair_part_ids", []),
-        "eye_id": traits_list[0].get("eye_id", 0),
-        "face_skin_id": traits_list[0].get("face_skin_id", 0),
-        "body_skin_id": traits_list[0].get("body_skin_id", 0),
-    }
-
-
-def extract_style_traits(card: KoikatuCharaData) -> Dict[str, Any]:
-    """Extract style (structural) traits."""
-    custom = card.Custom.data
-    face = custom["face"]
-    body = custom["body"]
-    return {
-        "shapeValueFace": list(face.get("shapeValueFace", [])),
-        "shapeValueBody": list(body.get("shapeValueBody", [])),
-        "noseId": face.get("noseId", 0),
-        "lipLineId": face.get("lipLineId", 0),
-        "eyebrowId": face.get("eyebrowId", 0),
-        "headId": face.get("headId", 0),
-        "bustWeight": body.get("bustWeight", 0.0),
-        "bustSoftness": body.get("bustSoftness", 0.0),
-        "pupilWidth": face.get("pupilWidth", 0.8),
-        "pupilHeight": face.get("pupilHeight", 0.8),
-        "pupilX": face.get("pupilX", 0.5),
-        "pupilY": face.get("pupilY", 0.5),
-    }
-
-
-def style_group_signature(style_dir: Path) -> Dict[str, Any]:
-    """Compute style signature from a directory of style cards."""
-    import numpy as np
-    from collections import Counter
-
-    cards = list(style_dir.glob("*.png"))
-    if not cards:
-        return {
-            "average_traits": {}, "consensus_features": {},
-            "internal_similarity": 0.0, "member_count": 0, "member_paths": [],
-        }
-
-    print(f"[style] Analyzing {len(cards)} cards in {style_dir.name}...")
-    all_traits = []
-    for cp in cards:
-        try:
-            raw = cp.read_bytes()
-            try:
-                card = KoikatuCharaData.load(raw)
-            except TypeError:
-                card = KoikatuCharaData.load(str(cp))
-            t = extract_style_traits(card)
-            t["_path"] = str(cp)
-            all_traits.append(t)
-        except Exception as e:
-            print(f"  [style] skipped {cp.name}: {e}")
-
-    if not all_traits:
-        return {"average_traits": {}, "consensus_features": {},
-                "internal_similarity": 0.0, "member_count": 0, "member_paths": []}
-
-    # Pairwise similarity
-    n = len(all_traits)
-    sims = []
-    for i in range(n):
-        for j in range(i + 1, n):
-            a = all_traits[i]
-            b = all_traits[j]
-            fa = np.array(a.get("shapeValueFace", []), dtype=np.float64)
-            fb = np.array(b.get("shapeValueFace", []), dtype=np.float64)
-            if len(fa) and len(fb):
-                ml = max(len(fa), len(fb))
-                fsim = float(np.dot(np.pad(fa, (0, ml-len(fa))), np.pad(fb, (0, ml-len(fb)))) /
-                             (np.linalg.norm(fa)*np.linalg.norm(fb)+1e-9))
-            else:
-                fsim = 0.0
-            sims.append(fsim)
-
-    internal_sim = sum(sims) / len(sims) if sims else 0.0
-
-    # Averages
-    face_arrays = [np.array(t["shapeValueFace"], dtype=np.float64) for t in all_traits]
-    body_arrays = [np.array(t["shapeValueBody"], dtype=np.float64) for t in all_traits]
-    mfl = max(len(a) for a in face_arrays)
-    mbl = max(len(a) for a in body_arrays)
-    avg_face = np.zeros(mfl)
-    avg_body = np.zeros(mbl)
-    for a in face_arrays:
-        avg_face[:len(a)] += a
-    for a in body_arrays:
-        avg_body[:len(a)] += a
-    avg_face /= n
-    avg_body /= n
-
-    # Consensus
-    consensus = {}
-    for key in ("noseId", "lipLineId", "eyebrowId", "headId", "bustWeight", "bustSoftness"):
-        vals = [t.get(key) for t in all_traits if t.get(key) is not None]
-        if vals:
-            consensus[key] = Counter(vals).most_common(1)[0][0]
-
-    return {
-        "average_traits": {"shapeValueFace": avg_face.tolist(), "shapeValueBody": avg_body.tolist()},
-        "consensus_features": consensus,
-        "internal_similarity": internal_sim,
-        "member_count": n,
-        "member_paths": [t["_path"] for t in all_traits],
-    }
-
-
-def apply_look_traits(
-    card: KoikatuCharaData,
-    look: Dict[str, Any],
-) -> None:
-    """Apply look traits to card in-place.
-
-    Copies BOTH surface colors AND structural features (hair kind, hair part
-    IDs, eye pupil ID, skin IDs) from the look source.  Previously this only
-    changed RGB colors, which meant the character kept the template's hair
-    style/body shape/eye type — the root cause of "style overpowers looks".
-    """
-    import copy
-
-    custom = card.Custom.data
-    hair = custom["hair"]
-    face = custom["face"]
-    body = custom["body"]
-
-    # ── Hair: kind + full part data ──
-    if "hair_kind" in look:
-        hair["kind"] = look["hair_kind"]
-
-    if "hair_parts" in look and look["hair_parts"]:
-        existing_parts = hair.get("parts", [])
-        look_parts = look["hair_parts"]
-
-        # Ensure enough slots exist
-        while len(existing_parts) < len(look_parts):
-            existing_parts.append({})
-
-        for i, lp in enumerate(look_parts):
-            if i < len(existing_parts):
-                existing_parts[i].clear()
-                existing_parts[i].update(copy.deepcopy(lp))
-
-        # Zero out extras
-        for i in range(len(look_parts), len(existing_parts)):
-            existing_parts[i].clear()
-            existing_parts[i]["id"] = 0
-
-    # ── Eyes: pupil ID + colors ──
-    if "eye_id" in look:
-        for p in face.get("pupil", []):
-            p["id"] = look["eye_id"]
-
-    if "eye_color" in look:
-        ec = look["eye_color"]
-        for p in face.get("pupil", []):
-            p["baseColor"] = [float(ec[0]), float(ec[1]), float(ec[2]), 1.0]
-
-    # ── Skin colors ──
-    smc = look.get("skin_main_color", [1.0, 1.0, 1.0])
-    ssc = look.get("skin_sub_color", [1.0, 1.0, 1.0])
-    for target in (face, body):
-        target["skinMainColor"] = [float(smc[0]), float(smc[1]), float(smc[2]), 1.0]
-        target["skinSubColor"] = [float(ssc[0]), float(ssc[1]), float(ssc[2]), 1.0]
-
-    # ── Skin IDs ──
-    if "face_skin_id" in look:
-        face["skinId"] = look["face_skin_id"]
-    if "body_skin_id" in look:
-        body["skinId"] = look["body_skin_id"]
-
-
-def apply_style_traits(
-    card: KoikatuCharaData,
-    signature: Dict[str, Any],
-    blend: float = 1.0,
-) -> None:
-    """Apply style traits to card in-place."""
-    import numpy as np
-
-    custom = card.Custom.data
-    face = custom["face"]
-    body = custom["body"]
-    avg = signature.get("average_traits", {})
-    cons = signature.get("consensus_features", {})
-
-    # Face shape
-    cur = np.array(face.get("shapeValueFace", []), dtype=np.float64)
-    tgt = np.array(avg.get("shapeValueFace", []), dtype=np.float64)
-    if len(tgt) > 0:
-        ml = max(len(cur), len(tgt))
-        cf = np.pad(cur, (0, ml - len(cur)))
-        tf = np.pad(tgt, (0, ml - len(tgt)))
-        face["shapeValueFace"] = (cf + blend * (tf - cf))[:ml].tolist()
-
-    # Body shape
-    cur = np.array(body.get("shapeValueBody", []), dtype=np.float64)
-    tgt = np.array(avg.get("shapeValueBody", []), dtype=np.float64)
-    if len(tgt) > 0:
-        ml = max(len(cur), len(tgt))
-        cb = np.pad(cur, (0, ml - len(cur)))
-        tb = np.pad(tgt, (0, ml - len(tgt)))
-        body["shapeValueBody"] = (cb + blend * (tb - cb))[:ml].tolist()
-
-    # Discrete features
-    for key in ("noseId", "lipLineId", "eyebrowId", "headId"):
-        if key in cons:
-            face[key] = cons[key]
-    for key in ("bustWeight", "bustSoftness"):
-        if key in cons:
-            body[key] = cons[key]
-    for key in ("pupilWidth", "pupilHeight", "pupilX", "pupilY"):
-        if key in cons:
-            face[key] = cons[key]
-
-
-def set_defaults_nude(card: KoikatuCharaData) -> None:
-    """Set all clothes to nude/skin-tone (id=0)."""
-    coord = card.Coordinate.data
-    slot = coord[0]
-    clothes = slot["clothes"]
-    parts = clothes["parts"]
-    NUDE = [0.95, 0.85, 0.78, 1.0]
-
-    for part in parts:
-        part["id"] = 0
-        part["emblemeId"] = 0
-        part["emblemeId2"] = 0
-        part["hideOpt"] = [False, False]
-        part["sleevesType"] = 0
-        for ci in part.get("colorInfo", []):
-            ci["baseColor"] = list(NUDE)
-            ci["pattern"] = 0
-            ci["patternColor"] = list(NUDE)
-            ci["tiling"] = [0.0, 0.0]
-
-
-def inject_clothes(target: KoikatuCharaData, source: KoikatuCharaData) -> None:
-    """Copy clothes from source card into target."""
-    import copy
-    src_clothes = source.Coordinate.data[0]["clothes"]
-    tgt_clothes = target.Coordinate.data[0]["clothes"]
-    tgt_parts = tgt_clothes["parts"]
-    src_parts = src_clothes["parts"]
-
-    for i, sp in enumerate(src_parts):
-        if i < len(tgt_parts):
-            tgt_parts[i].clear()
-            tgt_parts[i].update(copy.deepcopy(sp))
-
-    tgt_clothes.clear()
-    tgt_clothes.update(copy.deepcopy(src_clothes))
-
-
-# ── Main Pipeline ────────────────────────────────────────────────────────────
+# ── Pipeline (delegates card building to card_builder.py) ────────────────────
 
 def run_pipeline(args: argparse.Namespace) -> int:
     """Execute the full build pipeline."""
@@ -581,7 +250,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     primary_card = None
     try:
         primary_card = KoikatuCharaData.load(str(look_path))
-        primary_look = extract_look_traits(primary_card)
+        primary_look = card_builder.extract_look_traits(primary_card)
         print(f"  Loaded as KK character card: {look_path.name}")
     except Exception as e:
         print(f"  Not a KK character card ({look_path.name}), analyzing as image...")
@@ -664,7 +333,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             for ec in extra_cards:
                 try:
                     ec_card = KoikatuCharaData.load(str(ec))
-                    et = extract_look_traits(ec_card)
+                    et = card_builder.extract_look_traits(ec_card)
                     et["meta"] = {"source": ec.name}
                     extra_traits.append(et)
                     print(f"    + {ec.name}")
@@ -732,7 +401,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         print(f"    - {ec.name}: {e} / {e2}")
             if extra_traits:
                 all_traits = [primary_look] + extra_traits
-                primary_look = merge_look_traits(all_traits)
+                primary_look = card_builder.merge_look_traits(all_traits)
                 print(f"  Merged look: hair={primary_look['hair_color']}, "
                       f"eyes={primary_look['eye_color']}, skin={primary_look['skin_main_color']}")
         else:
@@ -745,7 +414,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         print(f"[run_build] ERROR: style dir not found: {style_dir}")
         return 1
 
-    style_sig = style_group_signature(style_dir)
+    style_sig = card_builder.style_group_signature(style_dir)
     print(f"  Style: {style_sig['member_count']} members, "
           f"internal sim={style_sig['internal_similarity']:.3f}")
 
@@ -759,12 +428,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
     card = KoikatuCharaData.load(str(base_path))
 
     # Apply look
-    apply_look_traits(card, primary_look)
+    card_builder.apply_look_traits(card, primary_look)
     print("  Look traits applied")
 
     # Apply style
     if style_sig["member_count"] > 0:
-        apply_style_traits(card, style_sig, blend=args.style_blend)
+        card_builder.apply_style_traits(card, style_sig, blend=args.style_blend)
         print(f"  Style traits applied (blend={args.style_blend})")
     else:
         print("  No style traits (empty style dir)")
@@ -774,10 +443,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
         print("  Clothes: keeping original from look card")
     elif args.clothes_from and args.clothes_from.exists():
         src = KoikatuCharaData.load(str(args.clothes_from))
-        inject_clothes(card, src)
+        card_builder.inject_clothes(card, src)
         print(f"  Clothes: injected from {args.clothes_from.name}")
     else:
-        set_defaults_nude(card)
+        card_builder.set_defaults_nude(card)
         print("  Clothes: set to default nude (id=0)")
 
     # Metadata override
@@ -801,7 +470,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     # Verify
     print("\n  Verification:")
     v = KoikatuCharaData.load(str(output_path))
-    vlook = extract_look_traits(v)
+    vlook = card_builder.extract_look_traits(v)
     print(f"    Hair:  {vlook['hair_color']}")
     print(f"    Eyes:  {vlook['eye_color']}")
     print(f"    Skin:  {vlook['skin_main_color']}")
