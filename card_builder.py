@@ -36,6 +36,7 @@ import argparse
 import copy
 import json
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -50,6 +51,70 @@ from clothing.decouple import (
     strip_clothes,
     inject_clothes,
 )
+
+# ── CharacterSpec — central contract between AI layer and card builder ───────
+
+@dataclass
+class CharacterSpec:
+    """Versioned contract describing what a character card should look like.
+
+    This is the interface between the AI/vision layer (which produces a spec
+    from reference images) and the card-building layer (which applies it to
+    a Koikatsu card).  The spec is serializable to JSON so runs can be
+    reproduced, audited, and re-optimized later.
+
+    version: schema version — incremented when fields are added/removed.
+    character_references: paths to character reference images (anime/art).
+    style_references: paths to style reference images or Koikatsu cards
+                      that define the target artist/style aesthetic.
+    base_card: optional path to a Koikatsu card to use as the structural
+               base (body mesh, blockdata structure, etc.).
+    look: surface traits — hair color, eye color, skin tone, hair parts.
+          Populated by the analyzer; applied by apply_look_traits().
+    style: structural traits — face/body shape sliders, feature IDs.
+           Populated by style_group_signature(); applied by apply_style_traits().
+           May include variance/confidence for each slider (see below).
+    clothing: clothing preferences (mode, specific items, etc.).
+    constraints: builder constraints (preserve_base_body, preserve_height, etc.).
+    """
+    version: int = 1
+
+    character_references: List[str] = field(default_factory=list)
+    style_references: List[str] = field(default_factory=list)
+    base_card: Optional[str] = None
+
+    look: Dict[str, Any] = field(default_factory=dict)
+    style: Dict[str, Any] = field(default_factory=dict)
+    clothing: Dict[str, Any] = field(default_factory=lambda: {"mode": "best_effort"})
+    constraints: Dict[str, Any] = field(default_factory=dict)
+
+    def to_json(self) -> Dict[str, Any]:
+        """Serialize to a JSON-serializable dict."""
+        return {
+            "version": self.version,
+            "character_references": self.character_references,
+            "style_references": self.style_references,
+            "base_card": self.base_card,
+            "look": self.look,
+            "style": self.style,
+            "clothing": self.clothing,
+            "constraints": self.constraints,
+        }
+
+    @classmethod
+    def from_json(cls, data: Dict[str, Any]) -> CharacterSpec:
+        """Deserialize from a JSON-serializable dict."""
+        return cls(
+            version=data.get("version", 1),
+            character_references=data.get("character_references", []),
+            style_references=data.get("style_references", []),
+            base_card=data.get("base_card"),
+            look=data.get("look", {}),
+            style=data.get("style", {}),
+            clothing=data.get("clothing", {"mode": "best_effort"}),
+            constraints=data.get("constraints", {}),
+        )
+
 
 # ── paths ───────────────────────────────────────────────────────────────────
 
@@ -353,15 +418,352 @@ def style_group_signature(style_dir: Path) -> Dict[str, Any]:
             counter = Counter(vals)
             consensus[key] = counter.most_common(1)[0][0]
 
+    # Compute per-slider variance and confidence.
+    # Variance: how much the group disagrees on each slider.
+    # Confidence: 1.0 - normalized_variance, where normalization is by the
+    #   maximum possible variance for a [0,1]-bounded slider (0.25 = variance
+    #   of a uniform distribution).  Low variance → high confidence → this is
+    #   a real style constraint.  High variance → low confidence → don't treat
+    #   as a style rule (the artist varies this slider widely).
+    var_face = np.zeros(max_face_len)
+    var_body = np.zeros(max_body_len)
+    for a in face_arrays:
+        var_face[:len(a)] += (a - avg_face[:len(a)]) ** 2
+    for a in body_arrays:
+        var_body[:len(a)] += (a - avg_body[:len(a)]) ** 2
+    var_face /= n
+    var_body /= n
+
+    max_var = 0.25  # maximum possible variance for [0,1]-bounded slider
+    conf_face = np.clip(1.0 - var_face / max_var, 0.0, 1.0).tolist()
+    conf_body = np.clip(1.0 - var_body / max_var, 0.0, 1.0).tolist()
+
     return {
         "average_traits": {
             "shapeValueFace": avg_face.tolist(),
             "shapeValueBody": avg_body.tolist(),
         },
+        "variance": {
+            "shapeValueFace": var_face.tolist(),
+            "shapeValueBody": var_body.tolist(),
+        },
+        "confidence": {
+            "shapeValueFace": conf_face,
+            "shapeValueBody": conf_body,
+        },
         "consensus_features": consensus,
         "internal_similarity": internal_sim,
         "member_count": n,
         "member_paths": [t["_path"] for t in all_traits],
+    }
+
+
+# ── CharacterSpec construction & application ─────────────────────────────────
+
+def save_character_spec(spec: CharacterSpec, path: Path) -> None:
+    """Serialize a CharacterSpec to a JSON file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(spec.to_json(), indent=2, ensure_ascii=False),
+                    encoding="utf-8")
+
+
+def load_character_spec(path: Path) -> CharacterSpec:
+    """Deserialize a CharacterSpec from a JSON file."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return CharacterSpec.from_json(data)
+
+
+def _extract_look_from_image_files(image_paths: List[Path]) -> Dict[str, Any]:
+    """Extract look traits from a list of reference images.
+
+    This is the placeholder for the vision-model analyzer.  Currently it
+    falls back to pixel-based color extraction (skin, hair, eyes) for
+    images that are not Koikatsu character cards.
+
+    In Phase 2, this will call a vision model to produce a structured
+    appearance description like:
+        {"hair": {"color": "dark_brown", "length": "long", "style": "straight"},
+         "eyes": {"color": "green", "shape": "large"},
+         "face": {"shape": "soft/rounded"},
+         "skin": {"tone": "light"}}
+
+    For now, if any path is a valid Koikatsu card, we extract from that.
+    Otherwise we fall back to pixel analysis.
+    """
+    import numpy as np
+    from collections import Counter
+
+    # Try to load as Koikatsu cards first — if any succeed, use card extraction
+    cards = []
+    for p in image_paths:
+        try:
+            card = KoikatuCharaData.load(str(p))
+            cards.append((p, card))
+        except Exception:
+            pass
+
+    if cards:
+        # Use the first loadable card for trait extraction
+        _, card = cards[0]
+        look = extract_look_traits(card)
+        look["meta"]["source"] = cards[0][0].name
+        look["meta"]["source_type"] = "koikatsu_card"
+        # Merge additional cards if available
+        if len(cards) > 1:
+            extra = [extract_look_traits(c) for _, c in cards[1:]]
+            for e in extra:
+                e["meta"]["source_type"] = "koikatsu_card"
+            merged = merge_look_traits([look] + extra)
+            merged["meta"]["source_type"] = "merged_koikatsu_cards"
+            merged["meta"]["source_count"] = len(cards)
+            return merged
+        return look
+
+    # Fall back to pixel analysis for non-card images
+    if not image_paths:
+        return {}
+
+    # Analyze the first image
+    from PIL import Image
+    img = Image.open(str(image_paths[0])).convert("RGB")
+    arr = np.array(img)
+    h, w, _ = arr.shape
+
+    # Skin tone: center region
+    center = arr[h // 4:3 * h // 4, w // 4:3 * w // 4]
+    skin_pixels = center.reshape(-1, 3)
+    skin_mask = (
+        (skin_pixels[:, 0] > 95) & (skin_pixels[:, 1] > 40) & (skin_pixels[:, 2] > 20)
+        & (skin_pixels[:, 0] > skin_pixels[:, 1])
+        & (skin_pixels[:, 1] > skin_pixels[:, 2])
+    )
+    if skin_mask.sum() > 100:
+        skin_color = skin_pixels[skin_mask].mean(axis=0)
+    else:
+        skin_color = center.reshape(-1, 3).mean(axis=0)
+
+    # Hair: dark regions in top third
+    top = arr[:h // 3, :]
+    dark_mask = (top.reshape(-1, 3)[:, 0] < 80) & (top.reshape(-1, 3)[:, 1] < 80) & (top.reshape(-1, 3)[:, 2] < 80)
+    if dark_mask.sum() > 50:
+        hair_color = top.reshape(-1, 3)[dark_mask].mean(axis=0)
+    else:
+        all_top = top.reshape(-1, 3)
+        brightness = all_top.mean(axis=1)
+        darkest_idx = np.argpartition(brightness, len(brightness) // 5)[:len(brightness) // 5]
+        hair_color = all_top[darkest_idx].mean(axis=0)
+
+    # Eye color: non-skin colored pixels in center band
+    center_band = arr[h // 3:2 * h // 3, w // 3:2 * w // 3]
+    pixels = center_band.reshape(-1, 3)
+    non_skin = ~(
+        (pixels[:, 0] > 95) & (pixels[:, 1] > 40) & (pixels[:, 2] > 20)
+        & (pixels[:, 0] > pixels[:, 1]) & (pixels[:, 1] > pixels[:, 2])
+    )
+    colored = pixels[non_skin]
+    eye_color = [0.3, 0.2, 0.1]  # fallback brown
+    if len(colored) > 100:
+        quantized = (colored // 32).astype(np.uint8)
+        tuples = [tuple(p) for p in quantized]
+        common = Counter(tuples).most_common(5)
+        for q, count in common:
+            r, g, b = q[0] * 32 + 16, q[1] * 32 + 16, q[2] * 32 + 16
+            saturation = max(r, g, b) - min(r, g, b)
+            if saturation > 30 and not (r < 60 and g < 60 and b < 60):
+                eye_color = [r / 255, g / 255, b / 255]
+                break
+
+    return {
+        "hair_color": [float(hair_color[0]) / 255, float(hair_color[1]) / 255, float(hair_color[2]) / 255],
+        "eye_color": eye_color,
+        "skin_main_color": [float(skin_color[0]) / 255, float(skin_color[1]) / 255, float(skin_color[2]) / 255],
+        "skin_sub_color": [float(skin_color[0]) / 255, float(skin_color[1]) / 255, float(skin_color[2]) / 255],
+        "hair_kind": 0,
+        "hair_part_ids": [],
+        "face_skin_id": 0,
+        "body_skin_id": 0,
+        "meta": {
+            "source": image_paths[0].name if image_paths else "",
+            "source_type": "pixel_analysis",
+            "note": "extracted from image pixels (not a Koikatsu card); vision model needed for accurate traits",
+        },
+    }
+
+
+def create_character_spec(
+    character_refs: List[Path],
+    style_refs: List[Path],
+    base_card: Optional[Path] = None,
+    *,
+    look: Optional[Dict[str, Any]] = None,
+    style: Optional[Dict[str, Any]] = None,
+) -> CharacterSpec:
+    """Create a CharacterSpec from reference images and optional overrides.
+
+    This is the primary entry point for the AI/vision layer to produce a
+    spec that the card builder can apply.
+
+    Args:
+        character_refs: Paths to character reference images (anime/art).
+        style_refs: Paths to style reference images or Koikatsu cards
+                    that define the target artist/style aesthetic.
+        base_card: Optional path to a Koikatsu card to use as the structural
+                   base (body mesh, blockdata structure, etc.).
+        look: Optional pre-computed look traits dict.  When provided,
+              this bypasses image analysis and is used directly.
+        style: Optional pre-computed style signature dict.  When provided,
+               this bypasses style_group_signature() and is used directly.
+
+    Returns:
+        A CharacterSpec with look and style populated from the references
+        (or from the provided overrides).
+    """
+    spec = CharacterSpec(
+        character_references=[str(p) for p in character_refs],
+        style_references=[str(p) for p in style_refs],
+        base_card=str(base_card) if base_card else None,
+    )
+
+    # Look: use provided dict, or extract from character reference images
+    if look is not None:
+        spec.look = look
+    elif character_refs:
+        spec.look = _extract_look_from_image_files(character_refs)
+
+    # Style: use provided dict, or compute from style reference cards
+    if style is not None:
+        spec.style = style
+    elif style_refs:
+        # Style references may be Koikatsu cards ( directories) or images.
+        # For now, if they're Koikatsu cards in a directory, use
+        # style_group_signature.  Otherwise the style field stays empty
+        # and will be filled by a vision model in Phase 2.
+        style_dir = style_refs[0].parent if style_refs[0].is_file() else style_refs[0]
+        if style_dir.is_dir():
+            sig = style_group_signature(style_dir)
+            if sig["member_count"] > 0:
+                spec.style = sig
+
+    return spec
+
+
+def apply_character_spec(
+    card: KoikatuCharaData,
+    spec: CharacterSpec,
+    style_blend: float = 1.0,
+) -> None:
+    """Apply a full CharacterSpec to a card (in-place).
+
+    This is the single high-level entry point for applying a spec to a
+    Koikatsu card.  It delegates to apply_look_traits() and
+    apply_style_traits() internally.
+
+    Args:
+        card: The KoikatuCharaData to modify.
+        spec: The CharacterSpec describing the desired appearance.
+        style_blend: How much to blend toward the style average
+                     (0.0 = keep original, 1.0 = full style).
+    """
+    # Apply look (hair, eyes, skin)
+    if spec.look:
+        apply_look_traits(card, spec.look)
+
+    # Apply style (face/body shape from style signature)
+    if spec.style and spec.style.get("member_count", 0) > 0:
+        apply_style_traits(card, spec.style, blend=style_blend)
+
+
+def build_card_from_spec(
+    base_card_path: Path,
+    spec: CharacterSpec,
+    output_path: Path,
+    use_default_clothes: bool = True,
+    clothes_source: Optional[Path] = None,
+    style_blend: float = 1.0,
+    metadata_override: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a character card from a base card + CharacterSpec.
+
+    This is the spec-based alternative to build_card().  It loads the
+    base card, applies the spec, handles clothing, and saves.
+
+    Args:
+        base_card_path: The Koikatsu card to use as the structural base.
+        spec: The CharacterSpec describing the desired appearance.
+        output_path: Where to write the resulting card.
+        use_default_clothes: If True, replace clothes with default/nude.
+        clothes_source: If set, inject clothes from this card.
+        style_blend: How much to blend toward the style average.
+        metadata_override: Optional dict to replace Parameter block fields.
+
+    Returns:
+        A report dict with build details (same shape as build_card()).
+    """
+    print(f"[build] Base card:   {base_card_path}")
+    print(f"[build] Output:      {output_path}")
+    print(f"[build] Clothes:     {'default nude' if use_default_clothes else 'keep original'}"
+          f"{' + injected from ' + str(clothes_source) if clothes_source else ''}")
+    print(f"[build] Style blend: {style_blend}")
+    print(f"[build] Spec:        version={spec.version}, "
+          f"char_refs={len(spec.character_references)}, "
+          f"style_refs={len(spec.style_references)}")
+
+    # Load base card
+    card = KoikatuCharaData.load(str(base_card_path))
+
+    # Apply the spec
+    apply_character_spec(card, spec, style_blend=style_blend)
+    print("[build] CharacterSpec applied")
+
+    # Handle clothes
+    if use_default_clothes:
+        if clothes_source and clothes_source.exists():
+            src = KoikatuCharaData.load(str(clothes_source))
+            inject_clothes(card, src)
+            print(f"[build] Clothes injected from {clothes_source.name}")
+        else:
+            set_defaults_nude(card)
+            print("[build] Clothes set to default nude (id=0)")
+    # else: keep original clothes from base card
+
+    # Parameter block
+    param = card.Parameter.data
+    if metadata_override:
+        param.update(metadata_override)
+        print(f"[build] Metadata overridden with {len(metadata_override)} fields")
+    else:
+        print("[build] Using base card's metadata as-is")
+
+    # Save
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    card.save(str(output_path))
+    sz = output_path.stat().st_size
+    print(f"[build] Saved: {output_path} ({sz} bytes)")
+
+    # Verify
+    print("[build] Verifying...")
+    v = KoikatuCharaData.load(str(output_path))
+    vt = extract_look_traits(v)
+    print(f"  Hair color: {vt['hair_color']}")
+    print(f"  Eye color:  {vt['eye_color']}")
+    print(f"  Skin:       {vt['skin_main_color']}")
+    print(f"  Hair kind:  {vt['hair_kind']}")
+
+    if spec.style.get("member_count", 0) > 0:
+        st = extract_style_traits(v)
+        print(f"  Face shape (first 5): {st['shapeValueFace'][:5]}")
+        print(f"  Body shape (first 5): {st['shapeValueBody'][:5]}")
+
+    clothes = v.Coordinate.data[0]["clothes"]["parts"]
+    print(f"  Clothes: {len(clothes)} parts, ids={[p['id'] for p in clothes]}")
+
+    return {
+        "output": str(output_path),
+        "size": sz,
+        "look_traits": vt,
+        "style_signature": spec.style,
+        "clothes_ids": [p["id"] for p in clothes],
+        "metadata": card.Parameter.data,
     }
 
 
@@ -388,6 +790,7 @@ def apply_look_traits(
         hair["kind"] = look["hair_kind"]
 
     if "hair_parts" in look and look["hair_parts"]:
+        # Full hair structure replacement (kind + parts)
         existing_parts = hair.get("parts", [])
         look_parts = look["hair_parts"]
 
@@ -402,6 +805,19 @@ def apply_look_traits(
         for i in range(len(look_parts), len(existing_parts)):
             existing_parts[i].clear()
             existing_parts[i]["id"] = 0
+    elif "hair_color" in look:
+        # Only hair color provided — apply to existing non-zero parts
+        # without changing structure
+        ec = look["hair_color"]
+        for p in hair.get("parts", []):
+            if p.get("id", 0) != 0:
+                p["baseColor"] = [float(ec[0]), float(ec[1]), float(ec[2]), 1.0]
+                p["startColor"] = [float(ec[0]), float(ec[1]), float(ec[2]), 1.0]
+                p["endColor"] = [float(ec[0]), float(ec[1]), float(ec[2]), 1.0]
+    elif "hair_color" in look and not look.get("hair_parts"):
+        # hair_color provided but no hair_parts and no hair_kind —
+        # fall through to the existing color-only path below
+        pass  # handled by the block below
 
     # ── Eyes: pupil ID + colors ──
     if "eye_id" in look:

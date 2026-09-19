@@ -32,7 +32,18 @@ using KKAPI.Maker;
 
 namespace KkRenderBridge
 {
-    // BepInEx plugin metadata — required for BepInEx to discover this plugin.
+    // <summary>
+    // This plug-in watches a directory for JSON render requests and
+    // renders the requested character card via Koikatsu's MakerAPI.
+    // </summary>
+    // <remarks>
+    // Protocol: submit_job() → render_requests/<jobid>.json
+    //           plugin polls → reads _requestDir/*.json
+    //           plugin renders → renders/<jobid>.png + response JSON
+    // Camera presets: CALIBRATE IN-GAME (see ApplyCameraPreset comments).
+    // Known issue: hair/cloth physics causes ~340 pixels of sub-pixel jitter.
+    // Fix: freeze Rigidbodies before capture (see CaptureAfterDelay).
+    // </remarks>
     [BepInPlugin("com.example.kkrenderbridge", "KkRenderBridge", "0.2.1")]
     internal class KkRenderBridgePlugin : BaseUnityPlugin
     {
@@ -447,7 +458,17 @@ namespace KkRenderBridge
             }
         }
 
-        // ---- Render job ----
+        // RenderJob loads the requested character into the Character
+        // Maker, applies a camera preset, waits for stabilization, and
+        // captures a screenshot.  It also writes a response JSON with
+        // the result.
+        // </summary>
+        // <remarks>
+        // This is called from Update() when a render job is dequeued.
+        // It does NOT block — it starts a coroutine (CaptureAfterDelay)
+        // and returns immediately.  The coroutine handles the actual
+        // capture and response writing.
+        // </remarks>
         private void RenderJob(RenderRequest req, string requestPath, string jobId)
         {
             _isRendering = true;
@@ -546,10 +567,10 @@ namespace KkRenderBridge
                 ApplyCameraPreset(_activePreset);
 
                 // Pass job metadata + stabilization settings to the capture coroutine.
-                // Use the resolved jobId from the entry so the response carries it.
+                // Use the jobId parameter (resolved from explicit job_id or filename).
                 StartCoroutine(CaptureAfterDelay(
                     outputPath, responsePath, requestPath,
-                    entry.jobId, req.camera_preset, req.character_path,
+                    jobId, req.camera_preset, req.character_path,
                     req.wait_frames, req.freeze_physics));
             }
             catch (Exception e)
