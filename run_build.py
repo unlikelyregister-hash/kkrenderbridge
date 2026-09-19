@@ -2,13 +2,48 @@
 """
 run_build.py — Master orchestrator for the Koikatsu character building pipeline.
 
-Phase 1 (foundation): KkRenderBridge protocol, CharacterSpec, run_build
-dedup, CandidateEvaluator abstraction — all complete.
+Phase 1 — FOUNDATION (complete):
+  1. KkRenderBridge protocol (reliable render IPC: job_id, wait_frames, freeze_physics)
+  2. CharacterSpec (versioned dataclass: character_references, style_references,
+     base_card, look, style, constraints; to_json/from_json; save/load;
+     variance/confidence in style_group_signature)
+  3. run_build deduplication (all card-building delegated to card_builder.py)
+  4. CandidateEvaluator abstraction in optimizer.py (Candidate, CandidateScore,
+     CandidateEvaluator ABC, WDTagEvaluator, CandidateRecorder for Phase C)
 
-Phase 2A (new input model): reference-oriented CLI
-    --character-input, --style-input, --base-card, --run-id
-    Both legacy (--look/--style) and new (--character-input/--style-input)
-    converge on CharacterSpec → build_card_from_spec.
+Phase 2A — NEW INPUT MODEL (complete):
+  Both legacy and new CLI converge on CharacterSpec → build_card_from_spec.
+
+  Legacy CLI (unchanged behavior):
+    --look + --style  →  look traits + style signature  →  build card
+
+  New CLI (reference-oriented):
+    --character-input  →  character look (pixel analysis for non-KK images;
+                           KK card extraction when available; Phase 2B: vision)
+    --style-input      →  style signature from artist reference cards
+    --base-card        →  explicit structural template (auto-detected from inputs
+                           if not given)
+    --run-id           →  runs/<run_id>/ structure (input/, candidates/, final/,
+                           character_spec.json, run.json manifest)
+
+  Directory layout:
+    runs/<run_id>/
+    ├── input/            # staged input references
+    ├── candidates/       # future render candidates
+    ├── final/           # final card output
+    ├── character_spec.json  # saved spec for reproducibility
+    └── run.json         # manifest: timestamp, paths, input_mode, sizes
+
+  CLI parity:
+    --output is optional when --run-id is set (defaults to
+    runs/<run_id>/final/card.kkpe). --style is now optional (required only
+    in legacy mode). --character-input and --style-input accept directories
+    or single files.
+
+  Character analysis (Phase 2A placeholder):
+    Non-KK images → PIL/NumPy pixel analysis (hair/eye/skin color extraction).
+    KK cards → kkloader.extract_look_traits().
+    Phase 2B will replace the pixel analysis with a vision analyzer.
 
 Usage (legacy):
     python run_build.py \\
@@ -23,6 +58,23 @@ Usage (new — reference-oriented):
         --base-card ./input/Sarah.png \\
         --output ./runs/sarah_artist/card.kkpe \\
         --run-id sarah_artist
+
+Usage (new — auto output path with run-id):
+    python run_build.py \\
+        --character-input ./input/character \\
+        --style-input ./input/style \\
+        --base-card ./input/Sarah.png \\
+        --run-id sarah_artist
+    # Output: runs/sarah_artist/final/card.kkpe
+    # Spec:  runs/sarah_artist/character_spec.json
+    # Manifest: runs/sarah_artist/run.json
+
+Upcoming:
+  Phase 2B — Reference analysis (vision): character/style analyzer replacing
+    pixel analysis placeholder in the new CLI path.
+  Phase 2C — Vision evaluation: VisionModelEvaluator plugging into the
+    CandidateEvaluator interface from Phase 1.
+  Phase 3+ — Asset intelligence, custom clothing, Hermes orchestration.
 """
 
 from __future__ import annotations
@@ -101,12 +153,12 @@ EXAMPLES:
              "(legacy mode). Use --style-input for the new reference-oriented mode.",
     )
 
-    # Output
+    # Output (optional in new CLI when --run-id is set; required in legacy mode)
     ap.add_argument(
         "--output", "-o",
         type=Path,
-        required=True,
-        help="Output card path (.kkpe or .png)",
+        default=None,
+        help="Output card path (.kkpe or .png). Required in legacy mode; optional with --run-id (defaults to runs/<run_id>/final/card.kkpe).",
     )
 
     # Clothing options
