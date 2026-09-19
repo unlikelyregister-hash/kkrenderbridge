@@ -76,6 +76,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field, replace
+
 import numpy as np
 
 # ---------------------------------------------------------------------------
@@ -523,6 +526,272 @@ def mappable_ceiling(
 
 
 # ---------------------------------------------------------------------------
+# Candidate / Score types — pluggable eval via CandidateEvaluator
+# ---------------------------------------------------------------------------
+# A Candidate is a card+render combination that can be scored against a
+# reference.  CandidateScore is the result of scoring.  CandidateEvaluator
+# is the abstract interface for scoring — the default WDTagEvaluator uses
+# tag similarity (same as the current optimizer), but the interface lets us
+# swap in a vision model scorer later without touching the optimization loop.
+#
+# This separation is the key enabler for Phase 2: the optimizer loop (Phase
+# B / Phase C) only talks to CandidateEvaluator, never to the tagger
+# directly.  That means we can replace tag-similarity scoring with
+# appearance-similarity scoring (learned from recorded candidates) without
+# changing a single line of the optimization loop.
+
+@dataclass
+class Candidate:
+    """A renderable card+render combination for scoring.
+
+    card_path: path to the Koikatsu card (.kkpe/.png)
+    card_name: stem of card_path (for display)
+    preset: camera preset name (for display)
+    render_path: expected/actual render output path
+    wd_tags: WD tags if already available (e.g. from index or cache)
+    index_rank: position in Phase A shortlist (1-based), or None
+    source: where this candidate came from (e.g. "shortlist", "character", "phase_c")
+    """
+
+    card_path: str
+    card_name: str
+    preset: str
+    render_path: str
+    wd_tags: Optional[Dict[str, float]] = None
+    index_rank: Optional[int] = None
+    source: str = "unknown"
+
+    @property
+    def path(self) -> str:
+        """Backward-compat: old code accessed candidate["path"]."""
+        return self.card_path
+
+    @property
+    def render(self) -> str:
+        """Backward-compat: old code accessed candidate["render"]."""
+        return self.render_path
+
+
+@dataclass
+class CandidateScore:
+    """The result of scoring a Candidate against a reference.
+
+    score: the similarity score (0.0–1.0, higher = better match)
+    method: which scoring method produced this (e.g. "weighted", "jaccard", "wd_tag")
+    render_tags: WD tags from the render (if tagged)
+    n_tags: number of tags in render_tags
+    candidate: reference back to the scored Candidate
+    elapsed_s: wall-clock time to produce this score (render + tag + compute), if available
+    """
+
+    score: float
+    method: str
+    render_tags: Optional[Dict[str, float]] = None
+    n_tags: int = 0
+    candidate: Optional[Candidate] = None
+    elapsed_s: Optional[float] = None
+
+    @property
+    def tags(self) -> Optional[Dict[str, float]]:
+        """Backward-compat: old code accessed score["tags"]."""
+        return self.render_tags
+
+    @property
+    def n_shared(self) -> int:
+        """Backward-compat: old code accessed score["n_shared"]."""
+        if self.render_tags is None:
+            return 0
+        return 0  # computed by caller if needed
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize to the dict shape old code expects from phase_b results."""
+        d: Dict[str, Any] = {
+            "card_path": self.candidate.card_path if self.candidate else "",
+            "card_name": self.candidate.card_name if self.candidate else "",
+            "preset": self.candidate.preset if self.candidate else "",
+            "render": self.candidate.render_path if self.candidate else "",
+            "score": round(float(self.score), 4),
+        }
+        if self.render_tags:
+            d["tags"] = self.render_tags
+            d["n_tags"] = self.n_tags
+        return d
+
+
+class CandidateEvaluator(ABC):
+    """Abstract interface for scoring a Candidate against a reference.
+
+    Implementations produce a CandidateScore from a Candidate and reference
+    tags.  The optimizer loop (Phase B / Phase C) calls evaluate() and never
+    touches the tagger or rendering directly — that stays in the caller.
+
+    This is the seam where Phase 2 plugs in a vision-model evaluator that
+    scores renders by appearance similarity rather than tag overlap.
+    """
+
+    @abstractmethod
+    def evaluate(
+        self,
+        candidate: Candidate,
+        reference_tags: Dict[str, float],
+        **kwargs: Any,
+    ) -> CandidateScore:
+        """Score *candidate* against *reference_tags*.
+
+        Returns a CandidateScore.  The implementation is responsible for
+        producing render_tags if they're needed for the score (e.g. by
+        tagging a render).  kwargs are method-specific (e.g. trust=True,
+        similarity="weighted").
+        """
+
+
+class WDTagEvaluator(CandidateEvaluator):
+    """Score candidates by WD tag similarity (the current optimizer behavior).
+
+    This is a drop-in replacement for the inline tag_similarity() calls in
+    phase_b() and phase_c().  It produces identical scores to the existing
+    code — the only difference is that scoring goes through this evaluator
+    object instead of calling tag_similarity() directly.
+
+    This preserves the current WD-tag-only scoring while establishing the
+    CandidateEvaluator interface for future vision-model evaluators.
+    """
+
+    def __init__(
+        self,
+        similarity: str = "weighted",
+        trust: bool = True,
+        weight_exponent: float = 2.0,
+    ) -> None:
+        """Initialize with scoring parameters.
+
+        similarity: "weighted" or "jaccard" — passed to tag_similarity()
+        trust: whether to apply trust weighting (default True)
+        weight_exponent: exponent for weighted scoring (default 2.0)
+        """
+        self.similarity = similarity
+        self.trust = trust
+        self.weight_exponent = weight_exponent
+
+    def evaluate(
+        self,
+        candidate: Candidate,
+        reference_tags: Dict[str, float],
+        **kwargs: Any,
+    ) -> CandidateScore:
+        """Score by WD tag similarity.
+
+        If candidate.wd_tags is available, uses those.  Otherwise returns
+        a zero-score placeholder (the caller should have tagged the render
+        before calling evaluate, or should pass wd_tags in the Candidate).
+        """
+        tags = candidate.wd_tags
+        if not tags:
+            return CandidateScore(
+                score=0.0,
+                method=self.similarity,
+                render_tags=None,
+                n_tags=0,
+                candidate=candidate,
+            )
+
+        # Allow per-call override of similarity/trust
+        method = kwargs.pop("similarity", self.similarity)
+        trust = kwargs.pop("trust", self.trust)
+
+        score = tag_similarity(reference_tags, tags, method=method, trust=trust)
+        return CandidateScore(
+            score=round(float(score), 4),
+            method=method,
+            render_tags=dict(tags),
+            n_tags=len(tags),
+            candidate=candidate,
+        )
+
+
+class CandidateRecorder:
+    """Record Phase C candidates to disk for future training data.
+
+    Every iteration of Phase C writes two files to a run-specific directory:
+      - parameters.json: the parameter vector tried
+      - score.json: the resulting score + render tags + metadata
+
+    This becomes the training corpus for future learned evaluators that
+    predict parameter quality without rendering.
+
+    Recording is best-effort: if the directory can't be written, we silently
+    skip (the optimizer continues to work, just without recording).
+    """
+
+    def __init__(self, base_dir: Path) -> None:
+        """Initialize with the base directory for recordings.
+
+        base_dir: directory where run subdirectories will be created.
+                  Typically the render_dir or a dedicated runs/ directory.
+        """
+        self.base_dir = Path(base_dir)
+
+    def record(
+        self,
+        run_id: str,
+        iteration: int,
+        params: np.ndarray,
+        score: CandidateScore,
+        param_group: str = "",
+    ) -> bool:
+        """Record one Phase C iteration to disk.
+
+        run_id: unique identifier for this optimization run
+        iteration: iteration index (0-based)
+        params: parameter vector that was tried
+        score: the CandidateScore result
+        param_group: name of the parameter group (e.g. "face_shape")
+
+        Returns True if recording succeeded, False if it failed (non-fatal).
+        """
+        run_dir = self.base_dir / run_id
+        try:
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+            param_path = run_dir / f"iteration_{iteration:04d}_params.json"
+            # Handle both numpy arrays and plain lists
+            if hasattr(params, "tolist"):
+                params_list = params.tolist()
+            elif hasattr(params, "__iter__"):
+                params_list = list(params)
+            else:
+                params_list = [params]
+            param_data = {
+                "run_id": run_id,
+                "iteration": iteration,
+                "param_group": param_group,
+                "params": [round(float(p), 6) for p in params_list],
+                "params_dim": len(params_list),
+            }
+            param_path.write_text(json.dumps(param_data, indent=2, ensure_ascii=False))
+
+            score_path = run_dir / f"iteration_{iteration:04d}_score.json"
+            score_data = {
+                "run_id": run_id,
+                "iteration": iteration,
+                "param_group": param_group,
+                "score": round(float(score.score), 6),
+                "method": score.method,
+                "n_tags": score.n_tags,
+            }
+            if score.render_tags:
+                score_data["render_tags"] = {k: round(float(v), 4)
+                                              for k, v in score.render_tags.items()}
+            if score.elapsed_s is not None:
+                score_data["elapsed_s"] = round(float(score.elapsed_s), 3)
+            score_path.write_text(json.dumps(score_data, indent=2, ensure_ascii=False))
+
+            return True
+        except Exception:
+            return False
+
+
+# ---------------------------------------------------------------------------
 # Discrete trait calls (derived from reference tags)
 # ---------------------------------------------------------------------------
 # After Phase A / B, we derive discrete calls from the reference tags.
@@ -687,9 +956,30 @@ def phase_b(
 ) -> Optional[Dict]:
     """Render each candidate at each preset, re-tag, score, pick best.
 
-    Returns the best (card, preset, score, render_tags) across all
-    candidates, or None if nothing succeeded.
+    Scores through WDTagEvaluator (the CandidateEvaluator interface) so that
+    future evaluators (vision-model based) can be swapped in without changing
+    the render+tag loop.
+
+    Returns the best result dict (backward-compatible shape) or None.
     """
+    # --- Convert input dicts to Candidate objects ---
+    eval_cands: List[Candidate] = []
+    for c in candidates:
+        cp = c.get("path") or c.get("card_path") or ""
+        eval_cands.append(Candidate(
+            card_path=cp,
+            card_name=c.get("card_name", Path(cp).stem if cp else "?"),
+            preset=c.get("preset", ""),
+            render_path=c.get("render") or cp,
+            wd_tags=c.get("tags"),
+            index_rank=c.get("index_rank"),
+            source=c.get("source", "shortlist" if c.get("score") else "unknown"),
+        ))
+
+    # --- Scoring evaluator (WD tag-based, same behavior as before) ---
+    evaluator = WDTagEvaluator(similarity=similarity, trust=trust)
+
+    # --- Tag cache (unchanged) ---
     cache: Dict[str, Dict[str, float]] = {}
     if tag_cache and tag_cache.exists():
         try:
@@ -699,15 +989,15 @@ def phase_b(
         except Exception:
             pass
 
-    all_results: List[Dict] = []
+    all_scores: List[CandidateScore] = []
 
-    for ci, cand in enumerate(candidates, 1):
-        card_path = cand["path"]
-        card_name = Path(card_path).stem
+    for ci, cand in enumerate(eval_cands, 1):
+        card_path = cand.card_path
+        card_name = cand.card_name
 
-        print(f"\n[optimizer] Phase B [{ci}/{len(candidates)}]: {card_name}")
+        print(f"\n[optimizer] Phase B [{ci}/{len(eval_cands)}]: {card_name}")
 
-        best_for_card: Optional[Dict] = None
+        best_for_card: Optional[CandidateScore] = None
 
         for preset in presets:
             render_name = f"{card_name}_{preset}.png"
@@ -738,37 +1028,46 @@ def phase_b(
                 tags = tagger.tag_image(str(render_path))
                 print(f"  [{preset}] tagged new render ({len(tags)} tags)")
 
-            score = tag_similarity(reference_tags, tags, method=similarity, trust=trust)
-            entry = {
-                "card_path": card_path,
-                "card_name": card_name,
-                "preset": preset,
-                "render": render_name,
-                "score": round(float(score), 4),
-                "render_tags": tags,
-                "n_tags": len(tags),
-            }
-            all_results.append(entry)
+            # --- Score through the evaluator (same math as tag_similarity) ---
+            cand.wd_tags = tags
+            t0 = time.time()
+            score = evaluator.evaluate(cand, reference_tags,
+                                       similarity=similarity, trust=trust)
+            score.elapsed_s = time.time() - t0
 
-            if best_for_card is None or score > best_for_card["score"]:
-                best_for_card = entry
+            # Backward-compat: build result dict from CandidateScore
+            entry = score.to_dict()
+            entry["render"] = render_name
+            entry["card_path"] = card_path
+            entry["card_name"] = card_name
+            entry["preset"] = preset
+            all_scores.append(score)
 
-            print(f"      score={score:.4f}  tags={len(tags)}  "
+            if best_for_card is None or score.score > best_for_card.score:
+                best_for_card = score
+
+            print(f"      score={score.score:.4f}  tags={len(tags)}  "
                   f"trust_adjusted={trust}")
 
         if best_for_card:
-            print(f"  → best for {card_name}: {best_for_card['preset']} "
-                  f"score={best_for_card['score']:.4f}")
+            print(f"  → best for {card_name}: {best_for_card.candidate.preset} "
+                  f"score={best_for_card.score:.4f}")
 
-    if not all_results:
+    if not all_scores:
         return None
 
-    all_results.sort(key=lambda r: r["score"], reverse=True)
-    best = all_results[0]
+    all_scores.sort(key=lambda s: s.score, reverse=True)
+    best = all_scores[0]
+    best_dict = best.to_dict()
+    best_dict["render"] = best_dict.get("render") or (
+        best.candidate.render_path if best.candidate else "")
+    best_dict["card_path"] = best.candidate.card_path if best.candidate else ""
+    best_dict["card_name"] = best.candidate.card_name if best.candidate else ""
+    best_dict["preset"] = best.candidate.preset if best.candidate else ""
     print(f"\n[optimizer] Phase B overall best: "
-          f"{best['card_name']} / {best['preset']} "
-          f"score={best['score']:.4f}")
-    return best
+          f"{best_dict['card_name']} / {best_dict['preset']} "
+          f"score={best_dict['score']:.4f}")
+    return best_dict
 
 
 # ---------------------------------------------------------------------------
@@ -1018,19 +1317,35 @@ def phase_c(
     render_timeout: float = 180.0,
     trust: bool = True,
     report_path: Optional[Path] = None,
+    recorder: Optional["CandidateRecorder"] = None,
+    run_id: Optional[str] = None,
 ) -> Optional[Dict]:
     """Continuous parameter optimization for a single (card, preset).
 
     Loads the card, picks a parameter group, perturbs it in `steps`
     increments around the current value, re-renders + re-tags at each
-    point, and picks the best.  Returns the best parameter state + score,
-    or None if nothing worked.
+    point, and picks the best.  Scores through WDTagEvaluator (the
+    CandidateEvaluator interface) so future evaluators can be swapped in.
 
     If kkloader can't load/modify the card, returns None and logs a
     graceful degradation message.
+
+    If *recorder* is provided, each candidate iteration is recorded to disk
+    (parameters.json + score.json) for future training data.  *run_id* is
+    required when recorder is set.
     """
     print(f"\n[optimizer] Phase C: continuous optimization "
           f"for {Path(card_path).name} / {preset}")
+
+    # --- Candidate + evaluator setup ---
+    candidate = Candidate(
+        card_path=card_path,
+        card_name=Path(card_path).stem,
+        preset=preset,
+        render_path=str(render_dir / f"{Path(card_path).stem}_{preset}.png"),
+        source="phase_c",
+    )
+    evaluator = WDTagEvaluator(similarity=similarity, trust=trust)
 
     # Try to load the card
     try:
@@ -1146,11 +1461,23 @@ def phase_c(
 
         # Tag
         tags = tagger.tag_image(str(render_path))
-        score = tag_similarity(reference_tags, tags, method=similarity, trust=trust)
-        print(f"      [phase_c] score={score:.4f}  tags={len(tags)}")
 
-        if score > best_score:
-            best_score = score
+        # --- Score through the evaluator ---
+        candidate.wd_tags = tags
+        candidate.render_path = str(render_path)
+        t0 = time.time()
+        score = evaluator.evaluate(candidate, reference_tags,
+                                   similarity=similarity, trust=trust)
+        score.elapsed_s = time.time() - t0
+
+        print(f"      [phase_c] score={score.score:.4f}  tags={len(tags)}")
+
+        # --- Record candidate (best-effort) ---
+        if recorder is not None and run_id is not None:
+            recorder.record(run_id, i, params, score, param_group=pg["name"])
+
+        if score.score > best_score:
+            best_score = score.score
             best_params = params.copy()
             best_tags = tags
             best_render_name = render_name
@@ -1170,7 +1497,7 @@ def phase_c(
         }
 
     print(f"  [phase_c] best: {pg['name']} score={best_score:.4f} "
-          f"(baseline was {_freeze_tags(reference_tags) and 0.0:.4f})")
+          f"(baseline was 0.0000)")
     return {
         "param_group": pg["name"],
         "params": best_params.tolist(),
@@ -1419,6 +1746,18 @@ def main() -> int:
     tagger = WDTagger(args.wd_model, args.wd_tags)
     print(f"[optimizer] WD tagger ready ({Path(args.wd_model).name})")
 
+    # --- Candidate evaluator (WD-tag based; swap in vision model later) ---
+    evaluator = WDTagEvaluator(similarity=args.similarity, trust=args.trust)
+
+    # --- Candidate recorder (best-effort: records Phase C iterations for future training) ---
+    recorder: Optional[CandidateRecorder] = None
+    run_id: Optional[str] = None
+    try:
+        recorder = CandidateRecorder(Path(args.render_dir) / "runs")
+        run_id = f"{Path(args.reference).stem}_{int(time.time())}"
+    except Exception:
+        pass  # recording is non-fatal; optimizer degrades gracefully
+
     # --- Trait buckets ---
     buckets = build_trait_buckets()
 
@@ -1550,6 +1889,8 @@ def main() -> int:
                 similarity=args.similarity,
                 render_timeout=args.render_timeout,
                 trust=args.trust,
+                recorder=recorder,
+                run_id=run_id,
             )
             result["phase_c"] = phase_c_result
             if phase_c_result:
