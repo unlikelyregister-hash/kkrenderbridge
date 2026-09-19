@@ -368,12 +368,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
         style_input = args.style_input
         style_dir: Optional[Path] = None
         if style_input:
+            style_paths: List[Path] = []
             if style_input.is_dir():
+                style_paths = sorted(style_input.glob("*.png"))
                 style_dir = style_input
-                style_cards = list(style_dir.glob("*.png"))
-                print(f"  Style input dir: {style_input} ({len(style_cards)} cards)")
+                print(f"  Style input dir: {style_input} ({len(style_paths)} cards)")
             elif style_input.is_file():
-                # Single file — use its parent as the style dir
+                style_paths = [style_input]
                 style_dir = style_input.parent
                 print(f"  Style input file: {style_input} (using parent dir as style dir)")
             else:
@@ -401,124 +402,56 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
         print(f"  Base card: {base_card_path}")
 
-        # ── Build CharacterSpec from inputs ────────────────────────────────
-        print("\n[2/6] Building CharacterSpec...")
+        # ── Step 2: Build CharacterSpec from vision analysis (Phase 2B) ─────
+        print("\n[2/6] Analyzing references with vision analyzer...")
 
-        # For Phase 2A, character analysis is a placeholder:
-        # we extract look traits from any Koikatsu cards found in character_input,
-        # or fall back to pixel analysis for non-KK images.
-        # In Phase 2B this will be replaced by a vision analyzer.
+        # Use the ReferenceAnalyzer with LocalCharacterProvider to extract
+        # character look + style signature from the reference images.
+        # The local provider delegates to card_builder's existing extraction:
+        #   - KK cards: extract_look_traits / style_group_signature
+        #   - non-KK images: pixel-based color extraction
+        # A real vision model can be swapped in by passing a different
+        # VisionProvider to ReferenceAnalyzer.
+        from vision import ReferenceAnalyzer, LocalCharacterProvider
+        vision_analyzer = ReferenceAnalyzer(provider=LocalCharacterProvider())
 
-        look_traits: Optional[Dict[str, Any]] = None
-        if char_paths:
-            # Try to load as Koikatsu cards first
-            kk_cards = []
-            for p in char_paths:
-                try:
-                    card = KoikatuCharaData.load(str(p))
-                    kk_cards.append((p, card))
-                except Exception:
-                    pass
-
-            if kk_cards:
-                # Use first loadable KK card for look extraction, merge others
-                first_path, first_card = kk_cards[0]
-                look_traits = card_builder.extract_look_traits(first_card)
-                look_traits["meta"]["source"] = first_path.name
-                if len(kk_cards) > 1:
-                    extra = [card_builder.extract_look_traits(c) for _, c in kk_cards[1:]]
-                    for e in extra:
-                        e["meta"]["source_type"] = "koikatsu_card"
-                    look_traits = card_builder.merge_look_traits([look_traits] + extra)
-                    look_traits["meta"]["source_type"] = "merged_koikatsu_cards"
-                    look_traits["meta"]["source_count"] = len(kk_cards)
-                print(f"  Character look: extracted from {len(kk_cards)} KK card(s)")
-            else:
-                # Fall back to pixel analysis for non-KK images (same as legacy code)
-                print(f"  Character look: pixel analysis on {len(char_paths)} image(s)")
-                # Use the first image for pixel analysis (simplified for Phase 2A)
-                try:
-                    from PIL import Image
-                    import numpy as np
-                    from collections import Counter
-
-                    img = Image.open(str(char_paths[0])).convert('RGB')
-                    arr = np.array(img)
-                    h, w, _ = arr.shape
-
-                    center = arr[h//4:3*h//4, w//4:3*w//4]
-                    skin_pixels = center.reshape(-1, 3)
-                    skin_mask = (
-                        (skin_pixels[:, 0] > 95) & (skin_pixels[:, 1] > 40) & (skin_pixels[:, 2] > 20) &
-                        (skin_pixels[:, 0] > skin_pixels[:, 1]) & (skin_pixels[:, 1] > skin_pixels[:, 2])
-                    )
-                    if skin_mask.sum() > 100:
-                        skin_color = skin_pixels[skin_mask].mean(axis=0)
-                    else:
-                        skin_color = center.reshape(-1, 3).mean(axis=0)
-
-                    top = arr[:h//3, :]
-                    dark_mask = (top.reshape(-1, 3)[:, 0] < 80) & (top.reshape(-1, 3)[:, 1] < 80) & (top.reshape(-1, 3)[:, 2] < 80)
-                    if dark_mask.sum() > 50:
-                        hair_color = top.reshape(-1, 3)[dark_mask].mean(axis=0)
-                    else:
-                        all_top = top.reshape(-1, 3)
-                        brightness = all_top.mean(axis=1)
-                        darkest_idx = np.argpartition(brightness, len(brightness)//5)[:len(brightness)//5]
-                        hair_color = all_top[darkest_idx].mean(axis=0)
-
-                    center_band = arr[h//3:2*h//3, w//3:2*w//3]
-                    pixels = center_band.reshape(-1, 3)
-                    non_skin = ~(
-                        (pixels[:, 0] > 95) & (pixels[:, 1] > 40) & (pixels[:, 2] > 20) &
-                        (pixels[:, 0] > pixels[:, 1]) & (pixels[:, 1] > pixels[:, 2])
-                    )
-                    colored = pixels[non_skin]
-                    eye_color = [0.3, 0.2, 0.1]
-                    if len(colored) > 100:
-                        quantized = (colored // 32).astype(np.uint8)
-                        tuples = [tuple(p) for p in quantized]
-                        common = Counter(tuples).most_common(5)
-                        for q, count in common:
-                            r, g, b = q[0]*32+16, q[1]*32+16, q[2]*32+16
-                            saturation = max(r, g, b) - min(r, g, b)
-                            if saturation > 30 and not (r < 60 and g < 60 and b < 60):
-                                eye_color = [r/255, g/255, b/255]
-                                break
-
-                    look_traits = {
-                        "hair_color": [float(hair_color[0])/255, float(hair_color[1])/255, float(hair_color[2])/255],
-                        "eye_color": eye_color,
-                        "skin_main_color": [float(skin_color[0])/255, float(skin_color[1])/255, float(skin_color[2])/255],
-                        "skin_sub_color": [float(skin_color[0])/255, float(skin_color[1])/255, float(skin_color[2])/255],
-                        "hair_kind": 0,
-                        "hair_part_ids": [],
-                        "face_skin_id": 0,
-                        "body_skin_id": 0,
-                        "meta": {"source": char_paths[0].name if char_paths else "", "note": "pixel-analyzed (Phase 2B: vision analyzer)"},
-                    }
-                    print(f"  Extracted: hair={look_traits['hair_color']}, "
-                          f"eyes={look_traits['eye_color']}, skin={look_traits['skin_main_color']}")
-                except Exception as e:
-                    print(f"  [warn] Pixel analysis failed: {e}")
-
-        # Style signature from style input
-        style_sig: Dict[str, Any] = {"member_count": 0}
-        if style_dir and style_dir.is_dir():
-            style_sig = card_builder.style_group_signature(style_dir)
-            print(f"  Style signature: {style_sig['member_count']} members, "
-                  f"internal sim={style_sig['internal_similarity']:.3f}")
-        else:
-            print("  No style input — proceeding without style")
-
-        # Construct CharacterSpec
-        spec = card_builder.CharacterSpec(
-            character_references=[str(p) for p in char_paths],
-            style_references=[str(style_dir)] if style_dir else [],
-            base_card=str(base_card_path) if base_card_path else None,
-            look=look_traits or {},
-            style=style_sig,
+        # Build the CharacterSpec directly (this calls analyze internally
+        # and converts the result to a CharacterSpec via spec_from_result).
+        spec = vision_analyzer.build_character_spec(
+            character_refs=char_paths,
+            style_refs=style_paths if style_paths else [],
+            base_card=base_card_path,
         )
+
+        # Ensure provenance is correct
+        spec.character_references = [str(p) for p in char_paths]
+        spec.style_references = [str(p) for p in (style_paths if style_paths else [])]
+        if base_card_path:
+            spec.base_card = str(base_card_path)
+
+        # Also get the raw analysis result for summary printing
+        analysis_result = vision_analyzer.analyze(
+            character_refs=char_paths,
+            style_refs=style_paths if style_paths else [],
+            base_card=base_card_path,
+        )
+
+        # Print analysis summary
+        print(f"  Character: confidence={analysis_result.character.confidence:.2f}")
+        if analysis_result.character.hair and analysis_result.character.hair.color_rgb:
+            print(f"    hair: {analysis_result.character.hair.color_rgb}")
+        if analysis_result.character.eyes and analysis_result.character.eyes.color_rgb:
+            print(f"    eyes: {analysis_result.character.eyes.color_rgb}")
+        if analysis_result.character.skin and analysis_result.character.skin.main_color_rgb:
+            print(f"    skin: {analysis_result.character.skin.main_color_rgb}")
+        if analysis_result.character.hair.length:
+            print(f"    hair length: {analysis_result.character.hair.length}")
+        if analysis_result.character.hair.style:
+            print(f"    hair style: {analysis_result.character.hair.style}")
+        if analysis_result.character.face.shape:
+            print(f"    face shape: {analysis_result.character.face.shape}")
+        print(f"  Style: confidence={analysis_result.style.confidence:.2f}, "
+              f"refs={len(analysis_result.style.provenance)}")
 
         # Save CharacterSpec to run dir
         if run_dir:
@@ -718,7 +651,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             else:
                 print(f"  No .png cards in look dir {look_dir}")
 
-        # ── Step 2: Analyze style directory ────────────────────────────────────
+        # ── Style signature from style directory ────────────────────────────
         print("\n[2/6] Analyzing style directory...")
         style_dir_path = args.style
         if not style_dir_path.is_dir():
