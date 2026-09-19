@@ -744,7 +744,7 @@ class RealVisionScorer(VisionScorer):
             "model_exists": bool(self.model_path and self.model_path.exists()),
             "model_family": self.model_family,
             "model_variant": self.model_variant,
-            "provider_configured": self.provider,
+            "provider": self.provider,
             "providers_available": available_providers,
             "character_weight": self.character_weight,
             "style_weight": self.style_weight,
@@ -757,6 +757,29 @@ class RealVisionScorer(VisionScorer):
             "is_real": True,
             "is_mock": False,
         }
+
+
+# Cosine similarity helper (used by RealVisionScorer._score_* methods)
+def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Compute cosine similarity between two normalized or unnormalized vectors."""
+    a_norm = a / (np.linalg.norm(a) + 1e-8)
+    b_norm = b / (np.linalg.norm(b) + 1e-8)
+    return float(np.dot(a_norm, b_norm))
+
+
+def aggregate_embeddings(embeddings: list[np.ndarray]) -> float:
+    """Aggregate multiple reference embeddings via max-pool in embedding space,
+    then return cosine similarity against the first embedding."""
+    if not embeddings:
+        return 0.0
+    if len(embeddings) == 1:
+        return 1.0
+    # Max-pool across references
+    stacked = np.stack(embeddings, axis=0)
+    pooled = np.max(stacked, axis=0)
+    pooled = pooled / (np.linalg.norm(pooled) + 1e-8)
+    # Compare against the first embedding (the render)
+    return cosine_similarity(embeddings[0], pooled)
 
 
 # ── Factory helper ────────────────────────────────────────────────────────────

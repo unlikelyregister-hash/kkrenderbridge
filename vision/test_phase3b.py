@@ -197,7 +197,7 @@ def test_real_scorer_model_info():
     assert info["model_exists"] is False
     assert info["is_real"] is True
     assert info["is_mock"] is False
-    assert "provider_configured" in info
+    assert "provider" in info
     assert "character_weight" in info
     assert "style_weight" in info
 
