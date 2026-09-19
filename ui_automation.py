@@ -286,12 +286,12 @@ def get_window_client_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
     if not hwnd:
         return None
     try:
-        # ClientToScreen for top-left corner
-        pt = ctypes.wintypes.POINT(0, 0)
-        if win32gui.ClientToScreen(hwnd, pt):
-            left, top = pt.x, pt.y
-        else:
+        # ClientToScreen for top-left corner — use tuple form which
+        # win32gui accepts on all pywin32 builds.
+        left_top = win32gui.ClientToScreen(hwnd, (0, 0))
+        if not left_top:
             return None
+        left, top = left_top
         # GetClientRect for size
         rect = win32gui.GetClientRect(hwnd)
         right = left + rect[2]
