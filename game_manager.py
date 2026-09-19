@@ -135,33 +135,146 @@ def kill_game() -> bool:
     return not is_game_running()
 
 
-# ── launch ──────────────────────────────────────────────────────────────────
+# ── single instance management ──────────────────────────────────────────────
+
+# Lock file for cross-process single-instance enforcement
+_LOCK_FILE = GAME_DIR / ".kkrenderbridge.lock"
+
+
+def _acquire_instance_lock() -> Tuple[bool, str]:
+    """Try to acquire the single-instance lock.
+
+    Returns:
+        (acquired: bool, message: str)
+    """
+    import time
+    try:
+        fd = os.open(str(_LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+        os.close(fd)
+        with open(_LOCK_FILE, "w") as f:
+            f.write(f"{os.getpid()}\n")
+            f.write(f"{time.time()}\n")
+        return (True, "")
+    except FileExistsError:
+        try:
+            content = _LOCK_FILE.read_text().strip().split("\n")
+            existing_pid = content[0] if content else "?"
+            return (False, f"Lock held by PID {existing_pid}")
+        except Exception:
+            return (False, "Lock file exists")
+
+
+def _release_instance_lock() -> None:
+    """Release the single-instance lock."""
+    try:
+        if _LOCK_FILE.exists():
+            _LOCK_FILE.unlink()
+    except Exception:
+        pass
+
+
+def find_existing_game(hwnd_required: bool = False) -> Optional[dict]:
+    """Find an existing Koikatsu instance.
+
+    Returns:
+        Dict with 'pid', 'hwnd' (if found), 'title' (if found), or None.
+    """
+    pids = get_game_pids()
+    if not pids:
+        return None
+
+    result = {"pid": pids[0], "pids": pids}
+
+    # Try to find the window
+    hwnd = find_game_window_in_game_manager()
+    if hwnd:
+        result["hwnd"] = hwnd
+        try:
+            result["title"] = win32gui.GetWindowText(hwnd)
+        except Exception:
+            result["title"] = ""
+
+    if hwnd_required and not result.get("hwnd"):
+        return None
+
+    return result
+
+
+# Import win32gui for window finding if available
+try:
+    import win32gui
+    _HAS_WIN32GUI = True
+except ImportError:
+    _HAS_WIN32GUI = False
+
+
+def find_game_window_in_game_manager() -> Optional[int]:
+    """Find Koikatsu window handle (game_manager version).
+
+    Separated from ui_automation to avoid circular imports.
+    """
+    if not _HAS_WIN32GUI:
+        return None
+    def enum_callback(hwnd, _):
+        if win32gui.IsWindowVisible(hwnd):
+            title = win32gui.GetWindowText(hwnd)
+            if "Koikatsu" in title:
+                result.append(hwnd)
+    result = []
+    win32gui.EnumWindows(enum_callback, None)
+    return result[0] if result else None
+
+
+# Override the launch() function to use single-instance lock
+
 
 def launch() -> Optional[int]:
-    """Launch Koikatsu.  Returns the PID, or None on failure."""
-    if not GAME_EXE.exists():
-        print(f"[game] ERROR: game executable not found: {GAME_EXE}")
+    """Launch Koikatsu (single-instance aware).
+
+    Checks for existing instance and reuses it if possible.
+    Uses a lock file to prevent concurrent launches.
+
+    Returns:
+        PID of the game process, or None on failure.
+    """
+    # Check for existing instance first
+    existing = find_existing_game()
+    if existing:
+        print(f"[game] Found existing Koikatsu instance (PID {existing['pid']})")
+        if existing.get("hwnd"):
+            hwnd = existing["hwnd"]
+            title = existing.get("title", "")
+            print(f"[game] Window HWND=0x{hwnd:X} title='{title}'")
+        return existing["pid"]
+
+    # No existing instance — acquire lock and launch
+    acquired, msg = _acquire_instance_lock()
+    if not acquired:
+        print(f"[game] Cannot launch: {msg}")
         return None
 
-    # Ensure no stale instance
-    if is_game_running():
-        print("[game] Game already running — not launching a second instance")
-        return get_game_pid()
-
-    print(f"[game] Launching {GAME_EXE} ...")
     try:
-        proc = subprocess.Popen(
-            [str(GAME_EXE)],
-            cwd=str(GAME_DIR),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NEW_CONSOLE,
-        )
-        print(f"[game] PID: {proc.pid}")
-        return proc.pid
-    except Exception as e:
-        print(f"[game] Launch failed: {e}")
-        return None
+        if not GAME_EXE.exists():
+            print(f"[game] ERROR: game executable not found: {GAME_EXE}")
+            return None
+
+        print(f"[game] Launching {GAME_EXE} ...")
+        try:
+            proc = subprocess.Popen(
+                [str(GAME_EXE)],
+                cwd=str(GAME_DIR),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+            print(f"[game] PID: {proc.pid}")
+            return proc.pid
+        except Exception as e:
+            print(f"[game] Launch failed: {e}")
+            return None
+    finally:
+        # Release lock after launch so other operations can proceed
+        _release_instance_lock()
 
 
 # ── scene detection ─────────────────────────────────────────────────────────

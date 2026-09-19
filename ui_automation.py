@@ -128,10 +128,29 @@ _ACTION_TABLE: Dict[str, Any] = {}
 _WORKSPACE = Path(r"C:\Users\Administrator\kk-workspace")
 _CONFIG_PATH = _WORKSPACE / "config" / "actions.json"
 
+# ── Single-instance lock ─────────────────────────────────────────────────────
+# Windows mutex to prevent two automation runs from launching Koikatsu
+# at the same time.  The mutex is unnamed (process-local) — it serializes
+# this Python process only.  For cross-process locking, use the lock file
+# in the workspace.
+_LOCK_FILE = _WORKSPACE / ".kkrenderbridge_automation.lock"
+
 # ── Deterministic female base card coordinates ───────────────────────────────
 # All coordinates are in 1920x1080 reference space.
-# ui_automation._map_to_screen() scales them to the actual display resolution.
-# Recorded on a 1920x1080 display for the female-character card loading workflow.
+# These were recorded as screen-absolute coordinates on a 1920x1080 display.
+# When the game is windowed, they are mapped relative to the game window's
+# client area so clicks land on the correct UI element regardless of window
+# position on the desktop.
+#
+# Coordinate space decision:
+#   The record_coords.py recorder uses GetCursorPos() → screen-absolute.
+#   The coordinates were recorded on a 1920x1080 display with the game
+#   filling the screen.  We treat them as 1920x1080 game-surface coordinates
+#   and map them into the game window's client area at runtime.
+#
+#   If the game is fullscreen/maximized at 1920x1080, screen-absolute ==
+#   window-client-area.  If windowed or on a different resolution, we map
+#   into the client area so the click lands on the intended UI element.
 
 FEMALE_BASE_CARD_COORDS = {
     "character_maker":  (515, 675),   # Character Maker button on title screen
@@ -145,6 +164,396 @@ FEMALE_BASE_CARD_COORDS = {
 # Expected screen resolution for these coordinates
 EXPECTED_REFERENCE_W = 1920
 EXPECTED_REFERENCE_H = 1080
+
+
+# ── Single-instance lock (file-based) ───────────────────────────────────────
+
+def acquire_single_instance_lock() -> Tuple[bool, str]:
+    """Try to acquire a single-instance lock for the automation runner.
+
+    Prevents two Hermes/test commands from launching Koikatsu simultaneously.
+    Uses a lock file in the workspace directory.
+
+    Returns:
+        (acquired, message): (True, "") if lock acquired.
+            (False, reason) if another instance holds the lock.
+    """
+    import time as _time
+    lock_path = _LOCK_FILE
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # Try to create the file exclusively
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
+        os.close(fd)
+        # Write PID for diagnostics
+        with open(lock_path, "w") as f:
+            f.write(f"{os.getpid()}\n")
+            f.write(f"{_time.time()}\n")
+        return (True, "")
+    except FileExistsError:
+        # Read existing lock info
+        try:
+            content = lock_path.read_text().strip().split("\n")
+            existing_pid = content[0] if content else "?"
+            acquired_at = content[1] if len(content) > 1 else "?"
+            return (False,
+                    f"Another automation instance appears to be running "
+                    f"(lock held by PID {existing_pid}, acquired at {acquired_at}). "
+                    f"Wait for it to finish or remove {_LOCK_FILE} manually.")
+        except Exception:
+            return (False,
+                    f"Lock file exists at {_LOCK_FILE}. "
+                    f"Remove it manually if no other automation is running.")
+
+
+def release_single_instance_lock() -> None:
+    """Release the single-instance lock."""
+    try:
+        if _LOCK_FILE.exists():
+            _LOCK_FILE.unlink()
+    except Exception:
+        pass
+
+
+# ── Window diagnostic functions ──────────────────────────────────────────────
+
+def find_game_process() -> Optional[int]:
+    """Find the Koikatsu process PID.
+
+    Returns:
+        PID of the first Koikatu.exe process, or None if not running.
+    """
+    from game_manager import get_game_pid
+    return get_game_pid()
+
+
+def find_game_window() -> Optional[int]:
+    """Find Koikatsu game window handle.
+
+    Enumerates all top-level windows and returns the first one whose title
+    contains 'Koikatsu'.
+
+    Returns:
+        HWND of the game window, or None if not found.
+    """
+    def enum_callback(hwnd, _):
+        if win32gui.IsWindowVisible(hwnd):
+            title = win32gui.GetWindowText(hwnd)
+            if "Koikatsu" in title:
+                result.append((hwnd, title))
+    # Use closure variable trick to collect results
+    result = []
+    win32gui.EnumWindows(enum_callback, None)
+    return result[0][0] if result else None
+
+
+def find_game_windows_all() -> List[Tuple[int, str]]:
+    """Find ALL Koikatsu windows.
+
+    Returns:
+        List of (hwnd, title) tuples for every visible Koikatsu window.
+    """
+    results = []
+    def enum_callback(hwnd, _):
+        if win32gui.IsWindowVisible(hwnd):
+            title = win32gui.GetWindowText(hwnd)
+            if "Koikatsu" in title:
+                results.append((hwnd, title))
+    win32gui.EnumWindows(enum_callback, None)
+    return results
+
+
+def get_game_window_rect(hwnd: int = None) -> Optional[Tuple[int, int, int, int]]:
+    """Get game window position and size (left, top, right, bottom).
+
+    Args:
+        hwnd: Window handle. If None, finds the game window first.
+
+    Returns:
+        (left, top, right, bottom) in screen pixels, or None.
+    """
+    if hwnd is None:
+        hwnd = find_game_window()
+    if hwnd:
+        return win32gui.GetWindowRect(hwnd)
+    return None
+
+
+def get_window_client_rect(hwnd: int) -> Optional[Tuple[int, int, int, int]]:
+    """Get the client area rectangle of a window.
+
+    Args:
+        hwnd: Window handle.
+
+    Returns:
+        (left, top, right, bottom) of the client area in screen pixels,
+        or None. The client area excludes the title bar and borders.
+    """
+    if not hwnd:
+        return None
+    try:
+        # ClientToScreen for top-left corner
+        pt = ctypes.wintypes.POINT(0, 0)
+        if win32gui.ClientToScreen(hwnd, pt):
+            left, top = pt.x, pt.y
+        else:
+            return None
+        # GetClientRect for size
+        rect = win32gui.GetClientRect(hwnd)
+        right = left + rect[2]
+        bottom = top + rect[3]
+        return (left, top, right, bottom)
+    except Exception:
+        return None
+
+
+def get_foreground_window_info() -> Optional[Tuple[int, str]]:
+    """Get info about the current foreground window.
+
+    Returns:
+        (hwnd, title) of the foreground window, or None.
+    """
+    fg = win32gui.GetForegroundWindow()
+    if fg:
+        title = win32gui.GetWindowText(fg)
+        return (fg, title)
+    return None
+
+
+def get_process_commandline(pid: int) -> Optional[str]:
+    """Get the command line of a process by PID.
+
+    Args:
+        pid: Process ID.
+
+    Returns:
+        Command line string, or None.
+    """
+    try:
+        import psutil
+        proc = psutil.Process(pid)
+        return proc.cmdline()
+    except ImportError:
+        # Fallback: use wmic
+        try:
+            r = subprocess.run(
+                ["wmic", "process", "where", f"ProcessId={pid}",
+                 "get", "CommandLine", "/format:list"],
+                capture_output=True, text=True, timeout=10,
+            )
+            for line in r.stdout.splitlines():
+                if line.startswith("CommandLine="):
+                    return line.split("=", 1)[1]
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return None
+
+
+def get_dpi_scale() -> float:
+    """Get the primary monitor's DPI scale factor.
+
+    Returns:
+        DPI scale (e.g. 1.0 for 96 DPI, 1.25 for 120 DPI, 1.5 for 144 DPI).
+    """
+    try:
+        # GetDeviceCaps with DESKTOPHORZRES / DESKTOPVERTRES gives the
+        # physical resolution, which we can compare to SM_CXSCREEN.
+        hdc = ctypes.windll.user32.GetDC(0)
+        if hdc:
+            phys_w = ctypes.windll.gdi32.GetDeviceCaps(hdc, 81)  # HORZRES
+            phys_h = ctypes.windll.gdi32.GetDeviceCaps(hdc, 82)  # VERTRES
+            ctypes.windll.user32.ReleaseDC(0, hdc)
+            sw, sh = _get_screen_size()
+            if phys_w > 0 and phys_h > 0:
+                # DPI scale = logical / physical
+                dpi_x = (sw / phys_w) * 96.0
+                return dpi_x / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def print_window_diagnostics(
+    hwnd: int = None,
+    pid: int = None,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Print comprehensive window diagnostics and return them as a dict.
+
+    Args:
+        hwnd: Window handle (finds one if None).
+        pid: Process ID (finds one if None).
+        verbose: Print the diagnostics.
+
+    Returns:
+        Dict with all diagnostic info.
+    """
+    from game_manager import get_game_pid, get_game_pids
+
+    info: Dict[str, Any] = {}
+
+    # Desktop / DPI
+    sw, sh = _get_screen_size()
+    info["desktop_resolution"] = (sw, sh)
+    dpi_scale = get_dpi_scale()
+    info["dpi_scale"] = dpi_scale
+
+    # PIDs
+    all_pids = get_game_pids()
+    info["koikatsu_pids"] = all_pids
+    if pid is None:
+        pid = get_game_pid()
+    info["selected_pid"] = pid
+
+    # Window
+    if hwnd is None:
+        hwnd = find_game_window()
+    info["hwnd"] = hwnd
+    info["hwnd_hex"] = f"0x{hwnd:X}" if hwnd else None
+
+    if hwnd:
+        rect = get_game_window_rect(hwnd)
+        info["window_rect"] = rect
+        if rect:
+            info["window_left"] = rect[0]
+            info["window_top"] = rect[1]
+            info["window_right"] = rect[2]
+            info["window_bottom"] = rect[3]
+            info["window_width"] = rect[2] - rect[0]
+            info["window_height"] = rect[3] - rect[1]
+
+        client_rect = get_window_client_rect(hwnd)
+        info["client_rect"] = client_rect
+        if client_rect:
+            info["client_left"] = client_rect[0]
+            info["client_top"] = client_rect[1]
+            info["client_width"] = client_rect[2] - client_rect[0]
+            info["client_height"] = client_rect[3] - client_rect[1]
+
+        window_title = win32gui.GetWindowText(hwnd)
+        info["window_title"] = window_title
+
+        # Is this window the foreground window?
+        fg_hwnd, fg_title = get_foreground_window_info() or (None, None)
+        info["foreground_hwnd"] = fg_hwnd
+        info["foreground_hwnd_hex"] = f"0x{fg_hwnd:X}" if fg_hwnd else None
+        info["foreground_title"] = fg_title
+        info["is_foreground"] = (fg_hwnd == hwnd)
+
+    # Command line
+    if pid:
+        cmdline = get_process_commandline(pid)
+        info["process_commandline"] = cmdline
+
+    if verbose:
+        print()
+        print(f"  Desktop resolution: {sw}x{sh}")
+        print(f"  DPI scale: {dpi_scale:.3f}x ({(dpi_scale*96):.0f} DPI)")
+        print()
+        print(f"  Koikatsu processes found: {len(all_pids)}")
+        for p in all_pids:
+            cmd = get_process_commandline(p) or "?"
+            print(f"    PID {p}: {cmd[:120]}")
+        print()
+        if pid:
+            print(f"  Selected PID: {pid}")
+        if hwnd:
+            print(f"  Window HWND: 0x{hwnd:X}")
+            if rect:
+                print(f"  Window rect: left={rect[0]}, top={rect[1]}, "
+                      f"right={rect[2]}, bottom={rect[3]}")
+                print(f"  Window size: {rect[2]-rect[0]}x{rect[3]-rect[1]}")
+            if client_rect:
+                print(f"  Client rect: left={client_rect[0]}, top={client_rect[1]}, "
+                      f"right={client_rect[2]}, bottom={client_rect[3]}")
+                print(f"  Client size: {client_rect[2]-client_rect[0]}x{client_rect[3]-client_rect[1]}")
+            print(f"  Window title: '{window_title}'")
+            print()
+            print(f"  Foreground HWND: {'0x'+format(fg_hwnd,'X') if fg_hwnd else 'None'}")
+            if fg_hwnd:
+                print(f"  Foreground title: '{fg_title}'")
+            print(f"  Game is foreground: {info.get('is_foreground', False)}")
+        else:
+            print("  No Koikatsu window found.")
+        print()
+
+    return info
+
+
+def bring_window_to_front(hwnd: int = None, verbose: bool = True) -> bool:
+    """Find the Koikatsu window and bring it to the foreground.
+
+    Args:
+        hwnd: Window handle (finds one if None).
+        verbose: Print progress messages.
+
+    Returns:
+        True if the game window is now the foreground window.
+    """
+    if hwnd is None:
+        hwnd = find_game_window()
+    if not hwnd:
+        if verbose:
+            print("  [error] No Koikatsu window to bring to front")
+        return False
+    return _set_foreground_hwnd(hwnd, verbose=verbose)
+
+
+def _set_foreground_hwnd(hwnd: int, verbose: bool = True) -> bool:
+    """Bring a window to the foreground, working around Windows foreground lock.
+
+    Uses the ALT-key simulation trick when SetForegroundWindow alone fails.
+
+    Args:
+        hwnd: Window handle to bring to front.
+        verbose: Print progress messages.
+
+    Returns:
+        True if the window is now the foreground window.
+    """
+    if verbose:
+        print(f"  Brining window 0x{hwnd:X} to foreground...")
+
+    # Try direct first
+    result = win32gui.SetForegroundWindow(hwnd)
+    if verbose:
+        print(f"  SetForegroundWindow returned: {result}")
+    if result:
+        time.sleep(0.3)
+        fg = win32gui.GetForegroundWindow()
+        if fg == hwnd:
+            if verbose:
+                print(f"  OK: Window 0x{hwnd:X} is now foreground")
+            return True
+        else:
+            if verbose:
+                fg_title = win32gui.GetWindowText(fg) if fg else "None"
+                print(f"  NOT foreground — foreground is 0x{fg:X} ('{fg_title}')")
+
+    # Fallback: ALT-key toggle to bypass foreground lock
+    if verbose:
+        print("  ALT-key toggle fallback...")
+    VK_MENU = 0x12
+    KEYEVENTF_KEYUP = 0x0002
+    ctypes.windll.user32.keybd_event(VK_MENU, 0, 0, 0)
+    time.sleep(0.05)
+    ctypes.windll.user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+    time.sleep(0.1)
+    win32gui.SetForegroundWindow(hwnd)
+    time.sleep(0.3)
+    fg = win32gui.GetForegroundWindow()
+    if fg == hwnd:
+        if verbose:
+            print(f"  OK: Window 0x{hwnd:X} is now foreground (via ALT toggle)")
+        return True
+    else:
+        if verbose:
+            fg_title = win32gui.GetWindowText(fg) if fg else "None"
+            print(f"  FAILED: Window 0x{hwnd:X} is NOT foreground")
+            print(f"  Foreground is 0x{fg:X} ('{fg_title}')")
+        return False
 
 
 # ── Windows API helpers ──────────────────────────────────────────────────────
@@ -163,8 +572,57 @@ def _screen_scale() -> Tuple[float, float]:
     return (sw / 1920.0, sh / 1080.0)
 
 
+def _map_to_client_area(
+    x1080: int, y1080: int, hwnd: int = None
+) -> Tuple[int, int]:
+    """Convert 1920x1080 reference coordinates to window client-area pixels.
+
+    The recorded coordinates were screen-absolute on a 1920x1080 display.
+    When the game window is smaller than or offset from the full screen,
+    we map the reference coordinate proportionally into the window's
+    client area so the click lands on the correct UI element.
+
+    Args:
+        x1080, y1080: Reference coordinates in 1920x1080 space.
+        hwnd: Game window handle. If None, finds the game window.
+
+    Returns:
+        (client_x, client_y) screen coordinates to click.
+    """
+    if hwnd is None:
+        hwnd = find_game_window()
+    if not hwnd:
+        # Fallback to screen-scale mapping
+        sx, sy = _screen_scale()
+        return (int(x1080 * sx), int(y1080 * sy))
+
+    client_rect = get_window_client_rect(hwnd)
+    if not client_rect:
+        # Fallback
+        sx, sy = _screen_scale()
+        return (int(x1080 * sx), int(y1080 * sy))
+
+    left, top, right, bottom = client_rect
+    cw = right - left
+    ch = bottom - top
+
+    if cw <= 0 or ch <= 0:
+        sx, sy = _screen_scale()
+        return (int(x1080 * sx), int(y1080 * sy))
+
+    # Map 1920x1080 reference into client area
+    # Coordinates are relative to the 1920x1080 game surface
+    mx = left + int(x1080 * cw / EXPECTED_REFERENCE_W)
+    my = top + int(y1080 * ch / EXPECTED_REFERENCE_H)
+    return (mx, my)
+
+
 def _map_to_screen(x1080: int, y1080: int) -> Tuple[int, int]:
-    """Convert 1920x1080 reference coordinates to actual screen pixels."""
+    """Convert 1920x1080 reference coordinates to actual screen pixels.
+
+    Legacy wrapper — uses global screen-scale ratio.
+    For window-aware clicking, use _map_to_client_area() instead.
+    """
     sx, sy = _screen_scale()
     return (int(x1080 * sx), int(y1080 * sy))
 
@@ -215,13 +673,47 @@ def mouse_move(x: int, y: int) -> None:
     ctypes.windll.user32.SetCursorPos(x, y)
 
 
-def mouse_click(x: int, y: int, button: str = "left") -> None:
+def mouse_click(
+    x: int, y: int, button: str = "left",
+    hwnd: int = None, log: bool = True,
+) -> Tuple[int, int]:
     """Move to position and click.
 
-    x, y are in 1920x1080 reference coordinates — they are scaled to the
-    actual screen resolution automatically.
+    x, y are in 1920x1080 reference coordinates — they are mapped to the
+    game window's client area for accurate clicking.  If the game window
+    cannot be found, falls back to global screen-scale mapping.
+
+    Args:
+        x, y: Reference coordinates in 1920x1080 space.
+        button: Mouse button ('left', 'right', 'middle').
+        hwnd: Target window handle (optional).
+        log: Print diagnostic info.
+
+    Returns:
+        (screen_x, screen_y) — the actual screen coordinates clicked.
     """
-    screen_x, screen_y = _map_to_screen(x, y)
+    # Determine the actual screen click position
+    if hwnd is not None:
+        screen_x, screen_y = _map_to_client_area(x, y, hwnd)
+        used_hwnd = hwnd
+    else:
+        hwnd_found = find_game_window()
+        if hwnd_found:
+            screen_x, screen_y = _map_to_client_area(x, y, hwnd_found)
+            used_hwnd = hwnd_found
+        else:
+            screen_x, screen_y = _map_to_screen(x, y)
+            used_hwnd = None
+
+    if log:
+        print(f"  [CLICK] reference=({x},{y})")
+        print(f"  [CLICK] screen=({screen_x},{screen_y})")
+        if used_hwnd:
+            print(f"  [CLICK] target HWND=0x{used_hwnd:X}")
+        # Get cursor position before moving
+        cur_x, cur_y = get_cursor_pos()
+        print(f"  [CLICK] cursor before move: ({cur_x},{cur_y})")
+
     mouse_move(screen_x, screen_y)
     time.sleep(0.05)
 
@@ -237,6 +729,14 @@ def mouse_click(x: int, y: int, button: str = "left") -> None:
         ctypes.windll.user32.mouse_event(MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0, 0)
         time.sleep(0.05)
         ctypes.windll.user32.mouse_event(MOUSEEVENTF_MIDDLEUP, 0, 0, 0, 0)
+
+    if log:
+        # Verify cursor landed where we expected
+        after_x, after_y = get_cursor_pos()
+        print(f"  [CLICK] cursor after click: ({after_x},{after_y})")
+        print(f"  [CLICK] button={button}")
+
+    return (screen_x, screen_y)
 
 
 def mouse_drag(
@@ -989,30 +1489,352 @@ def calibrate_coordinates(screenshot_dir: Path = None) -> Dict[str, Dict[str, An
     return template
 
 
+# ── Step-by-step test helpers ─────────────────────────────────────────────────
+
+_FEMALE_STEP_COORDS = FEMALE_BASE_CARD_COORDS  # alias for CLI use
+
+_STEP_DESCRIPTIONS = {
+    "character_maker":  "Click 'Character Maker' on title screen",
+    "female":           "Click 'Female' on gender selection",
+    "cards_menu":       "Open Cards menu",
+    "kkbridge_filter":  "Select KKBridge cards filter/sidebar",
+    "base_card":        "Select base card in grid",
+    "load":             "Click 'Load' button",
+}
+
+
+def _ensure_koikatsu_ready(
+    launch_if_needed: bool = False,
+    verbose: bool = True,
+) -> Optional[int]:
+    """Find or launch Koikatsu and bring its window to the foreground.
+
+    Args:
+        launch_if_needed: If True, launch the game when no instance exists.
+            If False, only use an existing instance.
+        verbose: Print diagnostic messages.
+
+    Returns:
+        Game window HWND, or None on failure.
+    """
+    from game_manager import find_existing_game, launch as game_launch
+
+    # Step 1: Find existing instance
+    existing = find_existing_game()
+    hwnd = None
+
+    if existing:
+        pid = existing["pid"]
+        hwnd = existing.get("hwnd")
+        print(f"[GAME] Found existing Koikatsu instance")
+        print(f"[GAME] PID={pid}")
+        if hwnd:
+            print(f"[GAME] HWND=0x{hwnd:X}")
+            try:
+                title = win32gui.GetWindowText(hwnd)
+                print(f"[GAME] Window title: '{title}'")
+            except Exception:
+                pass
+        else:
+            print(f"[GAME] Window: not found (process running but no visible window)")
+
+        # If we have a window, bring to foreground
+        if hwnd:
+            if verbose:
+                print(f"[GAME] Bringing window to foreground...")
+            if not _set_foreground_hwnd(hwnd, verbose=verbose):
+                print(f"[GAME] WARNING: Could not bring window to foreground")
+                # Continue anyway — the click might still work
+    else:
+        print("[GAME] No existing Koikatsu instance found.")
+        if not launch_if_needed:
+            print("[GAME] Use --launch to start the game.")
+            return None
+
+        # Launch
+        print(f"[GAME] Launching Koikatsu...")
+        pid = game_launch()
+        if pid is None:
+            print(f"[GAME] ERROR: Failed to launch Koikatsu")
+            return None
+        print(f"[GAME] PID={pid}")
+
+        # Wait for window to appear
+        if verbose:
+            print(f"[GAME] Waiting for window (up to 30s)...")
+        deadline = time.time() + 30.0
+        while time.time() < deadline:
+            hwnd = find_game_window()
+            if hwnd:
+                break
+            time.sleep(0.5)
+
+        if not hwnd:
+            print(f"[GAME] ERROR: Game window did not appear after 30 seconds")
+            return None
+
+        print(f"[GAME] HWND=0x{hwnd:X}")
+        try:
+            title = win32gui.GetWindowText(hwnd)
+            print(f"[GAME] Window title: '{title}'")
+        except Exception:
+            pass
+
+    # Bring to foreground
+    if hwnd:
+        if verbose:
+            print(f"[GAME] Bringing window to foreground...")
+        if not _set_foreground_hwnd(hwnd, verbose=verbose):
+            print(f"[GAME] WARNING: Window did not become foreground")
+        else:
+            print(f"[GAME] Window is foreground.")
+
+    # Print window diagnostics
+    if hwnd:
+        print_window_diagnostics(hwnd=hwnd, verbose=verbose)
+
+    return hwnd
+
+
+def _do_single_click_step(
+    step_name: str,
+    hwnd: int = None,
+    launch_if_needed: bool = False,
+    verbose: bool = True,
+) -> bool:
+    """Execute a single click step from the female card workflow.
+
+    Args:
+        step_name: One of the _FEMALE_STEP_COORDS keys.
+        hwnd: Target window handle (finds one if None).
+        launch_if_needed: Launch Koikatsu if not running.
+        verbose: Print diagnostic messages.
+
+    Returns:
+        True on success, False on failure.
+    """
+    if step_name not in _FEMALE_STEP_COORDS:
+        valid = ", ".join(sorted(_FEMALE_STEP_COORDS.keys()))
+        print(f"ERROR: Unknown step '{step_name}'")
+        print(f"  Valid steps: {valid}")
+        return False
+
+    coord = _FEMALE_STEP_COORDS[step_name]
+    desc = _STEP_DESCRIPTIONS.get(step_name, step_name)
+    x_ref, y_ref = coord
+
+    print(f"\n{'='*60}")
+    print(f"  Step: {step_name}")
+    print(f"  Description: {desc}")
+    print(f"{'='*60}")
+
+    # Ensure Koikatsu is ready
+    hw = _ensure_koikatsu_ready(launch_if_needed=launch_if_needed, verbose=verbose)
+    if hw is None:
+        print(f"ERROR: No Koikatsu window available")
+        return False
+
+    # Print coordinate info
+    print(f"[COORD] Reference resolution: {EXPECTED_REFERENCE_W}x{EXPECTED_REFERENCE_H}")
+    sw, sh = _get_screen_size()
+    print(f"[COORD] Current screen: {sw}x{sh}")
+    print(f"[COORD] Game window HWND: 0x{hw:X}")
+
+    client_rect = get_window_client_rect(hw)
+    if client_rect:
+        print(f"[COORD] Client area: {client_rect[2]-client_rect[0]}x{client_rect[3]-client_rect[1]} "
+              f"(left={client_rect[0]}, top={client_rect[1]})")
+        target_x, target_y = _map_to_client_area(x_ref, y_ref, hw)
+        print(f"[COORD] Mapped into client area: ({target_x},{target_y})")
+    else:
+        target_x, target_y = _map_to_screen(x_ref, y_ref)
+        print(f"[COORD] Client area: unavailable — using screen scale")
+        print(f"[COORD] Screen-scaled coordinate: ({target_x},{target_y})")
+
+    print(f"[COORD] Reference=({x_ref},{y_ref})")
+    print(f"[COORD] Actual click=({target_x},{target_y})")
+
+    # Execute the click
+    print(f"[ACTION] Clicking: {desc}")
+    result = mouse_click(x_ref, y_ref, hwnd=hw, log=True)
+    print(f"[ACTION] Click completed: screen=({result[0]},{result[1]})")
+
+    print()
+    return True
+
+
+def _cleanup_game_instances(verbose: bool = True) -> None:
+    """Clean up multiple Koikatsu instances.
+
+    Lists all instances and asks before killing.
+
+    Args:
+        verbose: Print diagnostic messages.
+    """
+    from game_manager import get_game_pids, kill_game
+
+    pids = get_game_pids()
+    if not pids:
+        print("[CLEANUP] No Koikatsu instances found.")
+        return
+
+    print(f"\n[CLEANUP] Found {len(pids)} Koikatsu instance(s):")
+    for pid in pids:
+        try:
+            import psutil
+            proc = psutil.Process(pid)
+            cmdline = " ".join(proc.cmdline())
+            create_time = proc.create_time()
+            print(f"  PID {pid}: started {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(create_time))}")
+            print(f"    Command: {cmdline[:150]}")
+        except ImportError:
+            print(f"  PID {pid}: (psutil not available)")
+        except Exception as e:
+            print(f"  PID {pid}: error - {e}")
+
+    if len(pids) <= 1:
+        print("[CLEANUP] Only one instance — nothing to clean up.")
+        return
+
+    print(f"\n[CLEANUP] {len(pids)-1} extra instance(s) detected.")
+    print("[CLEANUP] Use --kill to force-kill all instances, or close them manually.")
+    print("[CLEANUP] The automation will reuse the first instance it finds.")
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 def main() -> int:
     import argparse
-    
-    ap = argparse.ArgumentParser(description="Koikatsu UI automation")
+
+    ap = argparse.ArgumentParser(
+        description="Koikatsu UI automation — deterministic female card workflow "
+                    "with window diagnostics and step-by-step testing.",
+        epilog="EXAMPLES:\n"
+               "  python ui_automation.py --debug-window\n"
+               "  python ui_automation.py --test-click character_maker\n"
+               "  python ui_automation.py --test-click character_maker --launch\n"
+               "  python ui_automation.py --female-card-step character_maker\n"
+               "  python ui_automation.py --female-card-step female --launch\n"
+               "  python ui_automation.py --cleanup-game-instances\n"
+               "  python ui_automation.py --load-female-card path/to/card.png",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+
+    # Primary actions
+    ap.add_argument(
+        "--debug-window", action="store_true",
+        help="Find Koikatsu and print full window diagnostics (PID, HWND, rect, foreground). "
+             "Does NOT click anything.",
+    )
+    ap.add_argument(
+        "--test-click", type=str, metavar="STEP",
+        choices=["character_maker", "female", "cards_menu", "kkbridge_filter", "base_card", "load"],
+        help="Find Koikatsu, bring to foreground, and perform ONE click at the given step. "
+             "Stops after the click. Use --launch to start the game if not running.",
+    )
+    ap.add_argument(
+        "--female-card-step", type=str, metavar="STEP",
+        choices=["character_maker", "female", "cards_menu", "kkbridge_filter", "base_card", "load"],
+        help="Execute one step of the female card workflow: find/reuse Koikatsu, "
+             "bring to foreground, click the step coordinate, then exit. "
+             "Use --launch to start the game if not running.",
+    )
+    ap.add_argument(
+        "--launch", action="store_true",
+        help="When used with --test-click or --female-card-step, launch Koikatsu "
+             "if no instance is running.",
+    )
+    ap.add_argument(
+        "--cleanup-game-instances", action="store_true",
+        help="List all running Koikatsu instances and report how many extra ones exist.",
+    )
+    ap.add_argument(
+        "--load-female-card", type=str, metavar="CARD_PATH",
+        help="Deterministically load a female base card (female only). "
+             "Uses the full workflow: launch → CM → female → cards → KKBridge → load.",
+    )
+
+    # Legacy arguments (backward compatibility)
     ap.add_argument(
         "action",
         nargs="?",
-        default="list",
-        help="Action: list, run <sequence>, calibrate, load-table, save-table, load-female-card",
+        default=None,
+        help="Legacy action (list, run, calibrate). Use --help for new commands.",
     )
-    ap.add_argument("sequence", nargs="?", help="Sequence name to run")
-    ap.add_argument("--calibrate", action="store_true", help="Open coordinate calibration")
-    ap.add_argument("--load-table", type=Path, help="Load action table from file")
-    ap.add_argument("--save-table", type=Path, help="Save action table to file")
-    ap.add_argument("--list", action="store_true", help="List available sequences")
-    ap.add_argument("--load-female-card", type=str, metavar="CARD_PATH",
-                    help="Deterministically load a female base card (female only)")
-    
+    ap.add_argument("sequence", nargs="?", help="Legacy sequence name")
+    ap.add_argument("--calibrate", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--load-table", type=Path, help=argparse.SUPPRESS)
+    ap.add_argument("--save-table", type=Path, help=argparse.SUPPRESS)
+    ap.add_argument("--list", action="store_true", help=argparse.SUPPRESS)
+
     args = ap.parse_args()
-    
-    # Handle --load-female-card (takes precedence)
+
+    # ── New diagnostic/test commands (highest priority) ─────────────────────
+
+    # --debug-window: print diagnostics only, no clicking
+    if args.debug_window:
+        print("=" * 60)
+        print("  Koikatsu Window Diagnostics")
+        print("=" * 60)
+        pid = None
+        existing = find_existing_game()
+        if existing:
+            pid = existing["pid"]
+        hwnd = find_game_window()
+        info = print_window_diagnostics(hwnd=hwnd, pid=pid, verbose=True)
+        if hwnd:
+            print(f"  Window is ready for testing.")
+        else:
+            print(f"  No Koikatsu window found.")
+            if existing:
+                print(f"  Process exists (PID {existing['pid']}) but no visible window.")
+            else:
+                print(f"  Koikatsu is not running.")
+                print(f"  Launch it first, or use: python ui_automation.py --test-click character_maker --launch")
+        return 0
+
+    # --test-click: one click and stop
+    if args.test_click:
+        step = args.test_click
+        print(f"\n{'='*60}")
+        print(f"  Test Click: {step}")
+        print(f"{'='*60}")
+        ok = _do_single_click_step(
+            step_name=step,
+            launch_if_needed=args.launch,
+            verbose=True,
+        )
+        if ok:
+            print(f"  Test click '{step}': CLICK EXECUTED")
+            print(f"  Check the Koikatsu window to verify the UI changed.")
+        else:
+            print(f"  Test click '{step}': FAILED")
+        return 0 if ok else 1
+
+    # --female-card-step: one step with full diagnostics
+    if args.female_card_step:
+        step = args.female_card_step
+        ok = _do_single_click_step(
+            step_name=step,
+            launch_if_needed=args.launch,
+            verbose=True,
+        )
+        return 0 if ok else 1
+
+    # --cleanup-game-instances
+    if args.cleanup_game_instances:
+        _cleanup_game_instances(verbose=True)
+        return 0
+
+    # ── Legacy commands (backward compatibility) ─────────────────────────────
+
     if args.load_female_card:
+        # Acquire single-instance lock before starting
+        acquired, msg = acquire_single_instance_lock()
+        if not acquired:
+            print(f"ERROR: {msg}")
+            return 1
+
         try:
             success = load_female_base_card(args.load_female_card)
             return 0 if success else 1
@@ -1022,11 +1844,12 @@ def main() -> int:
         except Exception as e:
             print(f"ERROR: Unexpected error: {e}")
             return 1
-    
-    # Load action table
-    table = load_action_table()
-    
-    if args.list or args.action == "list":
+        finally:
+            release_single_instance_lock()
+
+    # Legacy action handling (very limited backward compat)
+    if args.action == "list" or args.list:
+        table = load_action_table()
         print("Available action sequences:")
         for name, seq in table.items():
             if isinstance(seq, dict):
@@ -1036,8 +1859,8 @@ def main() -> int:
             else:
                 print(f"  {name}: (metadata)")
         return 0
-    
-    if args.calibrate or args.action == "calibrate":
+
+    if args.action == "calibrate" or args.calibrate:
         print("=" * 60)
         print("  Coordinate Calibration Helper")
         print("=" * 60)
@@ -1053,21 +1876,27 @@ def main() -> int:
                 desc = a.get("description", "")
                 print(f"    click ({x}, {y}) — {desc}")
         return 0
-    
+
     if args.action == "run" and args.sequence:
+        table = load_action_table()
         success = run_action_sequence(args.sequence, table)
         return 0 if success else 1
-    
+
     if args.load_table:
         table = load_action_table(args.load_table)
         print(f"Loaded action table from {args.load_table}")
         print(f"Sequences: {list(table.keys())}")
-    
+
     if args.save_table:
+        table = load_action_table()
         save_action_table(table, args.save_table)
         print(f"Saved action table to {args.save_table}")
-    
-    return 0
+
+    # If nothing matched, show help with new commands
+    print()
+    print("Use --help for available commands.")
+    print("New commands: --debug-window, --test-click, --female-card-step, --cleanup-game-instances")
+    return 1
 
 
 if __name__ == "__main__":
