@@ -712,9 +712,11 @@ def _set_foreground_hwnd(hwnd: int, verbose: bool = True) -> bool:
     time.sleep(0.05)
     user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
     time.sleep(0.1)
-    win32gui.SetForegroundWindow(hwnd)
+    user32.SetForegroundWindow(hwnd)
     time.sleep(0.3)
-    fg = win32gui.GetForegroundWindow()
+    fg = user32.GetForegroundWindow()
+    if verbose:
+        print(f"  [FOREGROUND] after ALT toggle: fg=0x{fg:X}, success={fg == hwnd}")
     return fg == hwnd
 
 
