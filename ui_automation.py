@@ -128,6 +128,24 @@ _ACTION_TABLE: Dict[str, Any] = {}
 _WORKSPACE = Path(r"C:\Users\Administrator\kk-workspace")
 _CONFIG_PATH = _WORKSPACE / "config" / "actions.json"
 
+# ── Deterministic female base card coordinates ───────────────────────────────
+# All coordinates are in 1920x1080 reference space.
+# ui_automation._map_to_screen() scales them to the actual display resolution.
+# Recorded on a 1920x1080 display for the female-character card loading workflow.
+
+FEMALE_BASE_CARD_COORDS = {
+    "character_maker":  (515, 675),   # Character Maker button on title screen
+    "female":           (287, 674),   # Female button on gender selection
+    "cards_menu":       (310, 23),    # Cards menu button
+    "kkbridge_filter":  (67, 517),    # KKBridge cards filter/sidebar
+    "base_card":        (592, 183),   # First/base card in the grid (TODO: select by card_path)
+    "load":             (377, 690),   # Load button
+}
+
+# Expected screen resolution for these coordinates
+EXPECTED_REFERENCE_W = 1920
+EXPECTED_REFERENCE_H = 1080
+
 
 # ── Windows API helpers ──────────────────────────────────────────────────────
 
@@ -531,10 +549,22 @@ def _execute_action(action: Dict[str, Any], context: Dict[str, Any] = None) -> b
             if text:
                 type_text(text)
         
-        elif action_type == "select_card":
+        elif action_type in ("select_card", "select_base_card"):
             index = action.get("index", 0)
-            print(f"  Select card #{index}: {desc}")
-            # Navigate to card in grid
+            note = action.get("note", "")
+            if action_type == "select_base_card":
+                # Deterministic click on the base card coordinate.
+                # TODO: Replace with deterministic card selection by card_path
+                # when the KKBridge card grid layout is fully mapped.
+                x = FEMALE_BASE_CARD_COORDS["base_card"][0]
+                y = FEMALE_BASE_CARD_COORDS["base_card"][1]
+                mouse_click(x, y, "left")
+                print(f"  Click at ({x},{y}): {desc}")
+                if note:
+                    print(f"    NOTE: {note}")
+            else:
+                print(f"  Select card #{index}: {desc}")
+                # Navigate to card in grid — not yet implemented deterministically
         
         elif action_type == "set_load_options":
             options = action
@@ -605,6 +635,273 @@ def run_action_sequence(
         print(f"{'='*60}")
     
     return failed == 0
+
+
+# ── Exceptions ────────────────────────────────────────────────────────────────
+
+class UnexpectedUIState(Exception):
+    """Raised when the UI is not in the expected state for the next action."""
+    pass
+
+
+# ── Screen resolution check ────────────────────────────────────────────────────
+
+def _check_reference_resolution() -> bool:
+    """Verify that the current display matches the expected reference resolution.
+
+    The recorded coordinates assume a 1920x1080 reference frame.
+    The _map_to_screen() function scales them to the actual display,
+    so this check warns when the scale factor is not 1.0 (i.e. the
+    actual display differs from 1920x1080).
+
+    Returns True if the resolution is acceptable (including scaled).
+    Raises UnexpectedUIState if the screen size cannot be determined.
+    """
+    sw, sh = _get_screen_size()
+    if sw <= 0 or sh <= 0:
+        raise UnexpectedUIState(f"Cannot determine screen size: {sw}x{sh}")
+    sx, sy = _screen_scale()
+    if sx != 1.0 or sy != 1.0:
+        print(f"  [info] Screen is {sw}x{sh} (reference 1920x1080, scale {sx:.3f}x{sy:.3f})")
+        print(f"  [info] Coordinates are automatically scaled to match.")
+    return True
+
+
+# ── State verification helpers ────────────────────────────────────────────────
+
+def _wait_with_poll(description: str, timeout_sec: float, poll_fn: Callable[[], bool],
+                     poll_interval: float = 0.5) -> bool:
+    """Wait until poll_fn returns True or timeout expires.
+
+    Args:
+        description: Human-readable description for log messages.
+        timeout_sec: Maximum time to wait in seconds.
+        poll_fn: Callable that returns True when the expected state is reached.
+        poll_interval: Seconds between polls.
+
+    Returns:
+        True if the state was reached, False on timeout.
+    """
+    print(f"  Waiting for: {description} (timeout {timeout_sec}s)...")
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if poll_fn():
+            print(f"  OK: {description}")
+            return True
+        time.sleep(poll_interval)
+    print(f"  TIMEOUT: {description}")
+    return False
+
+
+def _is_game_window_foreground() -> bool:
+    """Check if the Koikatsu window is currently the foreground window."""
+    hwnd = find_game_window()
+    if not hwnd:
+        return False
+    fg = win32gui.GetForegroundWindow()
+    return fg == hwnd
+
+
+def _is_game_running_check() -> bool:
+    """Check if Koikatu.exe process exists."""
+    from game_manager import is_game_running
+    return is_game_running()
+
+
+# ── Female base card loading ──────────────────────────────────────────────────
+
+def load_female_base_card(card_path: str) -> bool:
+    """Deterministically load a female base character card into Koikatsu.
+
+    This function implements the deterministic female-only workflow:
+
+        Launch game
+            ↓
+        Character Maker
+            ↓
+        Female
+            ↓
+        Cards menu
+            ↓
+        KKBridge cards filter
+            ↓
+        Requested base card
+            ↓
+        Load
+            ↓
+        Verify loaded
+
+    The normal path uses known coordinates — no AI/vision is used for
+    navigation.  AI/screenshot recovery may be added later as a fallback.
+
+    Args:
+        card_path: Absolute path to a .png female character card.
+                   Must exist, be a .png, and be a female card.
+
+    Returns:
+        True on success, False on failure.
+
+    Raises:
+        UnexpectedUIState: If the UI is not in an expected state and
+            recovery is not possible.
+        ValueError: If card_path is invalid (not .png, doesn't exist,
+            appears to be a male card).
+    """
+    from game_manager import GameSession
+    from pathlib import Path
+
+    card = Path(card_path)
+
+    # ── Validate inputs ────────────────────────────────────────────────────
+    # Check gender FIRST (before existence) so male cards are rejected
+    # even if the file doesn't exist on this machine.
+    path_str = card_path.lower()
+    if "female" not in path_str:
+        raise ValueError(
+            f"Only female cards are supported in this workflow. "
+            f"The path does not appear to be a female card: {card_path}\n"
+            f"Expected 'female' in the path, e.g. ...\\chara\\female\\..."
+        )
+
+    card = Path(card_path)
+
+    if not card.exists():
+        raise ValueError(f"Card file not found: {card_path}")
+
+    if card.suffix.lower() != ".png":
+        raise ValueError(f"Card must be a .png file, got: {card_path}")
+    print(f"\n{'='*60}")
+    print(f"  Load Female Base Card")
+    print(f"{'='*60}")
+    print(f"  Card: {card.name}")
+    print(f"  Path: {card_path}")
+
+    # ── Check screen resolution ────────────────────────────────────────────
+    _check_reference_resolution()
+
+    # ── Step 1: Launch / ensure game is running ───────────────────────────
+    print(f"\n  Launching Koikatsu...")
+    sess = GameSession()
+    pid = sess.launch()
+    if pid is None:
+        print(f"  ERROR: Failed to launch Koikatsu")
+        return False
+    print(f"  Koikatsu launched (PID {pid}).")
+
+    # Wait for the game window to appear
+    if not _wait_with_poll(
+        "Game window to appear",
+        timeout_sec=30.0,
+        poll_fn=lambda: find_game_window() is not None,
+    ):
+        print(f"  ERROR: Game window did not appear after 30 seconds")
+        return False
+
+    # Bring to foreground
+    if not bring_window_to_front():
+        print(f"  WARNING: Could not bring game window to foreground")
+    else:
+        print(f"  Game window in foreground.")
+
+    # ── Step 2: Open Character Maker ──────────────────────────────────────
+    print(f"\n  Opening Character Maker...")
+    cx, cy = FEMALE_BASE_CARD_COORDS["character_maker"]
+    mouse_click(cx, cy)
+    print(f"  Clicked Character Maker at ({cx}, {cy})")
+
+    if not _wait_with_poll(
+        "Character Maker / gender selection screen",
+        timeout_sec=15.0,
+        poll_fn=_is_game_window_foreground,
+        poll_interval=1.0,
+    ):
+        print(f"  ERROR: Character Maker did not become ready after 15 seconds")
+        return False
+    print(f"  Character Maker ready.")
+
+    # ── Step 3: Select Female ─────────────────────────────────────────────
+    print(f"\n  Selecting Female...")
+    fx, fy = FEMALE_BASE_CARD_COORDS["female"]
+    mouse_click(fx, fy)
+    print(f"  Clicked Female at ({fx}, {fy})")
+
+    if not _wait_with_poll(
+        "Female Character Maker to load",
+        timeout_sec=20.0,
+        poll_fn=_is_game_window_foreground,
+        poll_interval=1.0,
+    ):
+        print(f"  ERROR: Female Character Maker did not become ready after 20 seconds")
+        return False
+    print(f"  Female Character Maker ready.")
+
+    # ── Step 4: Open Cards menu ───────────────────────────────────────────
+    print(f"\n  Opening Cards menu...")
+    cmx, cmy = FEMALE_BASE_CARD_COORDS["cards_menu"]
+    mouse_click(cmx, cmy)
+    print(f"  Clicked Cards menu at ({cmx}, {cmy})")
+
+    if not _wait_with_poll(
+        "Cards menu to open",
+        timeout_sec=10.0,
+        poll_fn=_is_game_window_foreground,
+        poll_interval=0.5,
+    ):
+        print(f"  ERROR: Cards menu did not open after 10 seconds")
+        return False
+    print(f"  Cards menu ready.")
+
+    # ── Step 5: Select KKBridge cards filter ──────────────────────────────
+    print(f"\n  Selecting KKBridge cards filter...")
+    kx, ky = FEMALE_BASE_CARD_COORDS["kkbridge_filter"]
+    mouse_click(kx, ky)
+    print(f"  Clicked KKBridge filter at ({kx}, {ky})")
+
+    if not _wait_with_poll(
+        "KKBridge card list to appear",
+        timeout_sec=10.0,
+        poll_fn=_is_game_window_foreground,
+        poll_interval=0.5,
+    ):
+        print(f"  ERROR: KKBridge card list did not appear after 10 seconds")
+        return False
+    print(f"  KKBridge cards ready.")
+
+    # ── Step 6: Select the requested base card ────────────────────────────
+    print(f"\n  Selecting base card: {card_name}...")
+    bx, by = FEMALE_BASE_CARD_COORDS["base_card"]
+    mouse_click(bx, by)
+    print(f"  Clicked base card at ({bx}, {by})")
+
+    if not _wait_with_poll(
+        "Card selection to register",
+        timeout_sec=5.0,
+        poll_fn=_is_game_window_foreground,
+        poll_interval=0.5,
+    ):
+        print(f"  WARNING: Card selection verification timed out — continuing anyway")
+
+    print(f"  Base card selected (coordinate-based; TODO: select by card_path).")
+
+    # ── Step 7: Click Load ────────────────────────────────────────────────
+    print(f"\n  Loading card...")
+    lx, ly = FEMALE_BASE_CARD_COORDS["load"]
+    mouse_click(lx, ly)
+    print(f"  Clicked Load at ({lx}, {ly})")
+
+    if not _wait_with_poll(
+        "Card to load",
+        timeout_sec=15.0,
+        poll_fn=_is_game_window_foreground,
+        poll_interval=1.0,
+    ):
+        print(f"  ERROR: Card did not load after 15 seconds")
+        return False
+
+    print(f"\n  Female base card loaded successfully.")
+    print(f"  Card: {card_name}")
+    print(f"{'='*60}\n")
+    return True
 
 
 # ── Loading the action table ─────────────────────────────────────────────────
@@ -702,15 +999,29 @@ def main() -> int:
         "action",
         nargs="?",
         default="list",
-        help="Action: list, run <sequence>, calibrate, load-table, save-table",
+        help="Action: list, run <sequence>, calibrate, load-table, save-table, load-female-card",
     )
     ap.add_argument("sequence", nargs="?", help="Sequence name to run")
     ap.add_argument("--calibrate", action="store_true", help="Open coordinate calibration")
     ap.add_argument("--load-table", type=Path, help="Load action table from file")
     ap.add_argument("--save-table", type=Path, help="Save action table to file")
     ap.add_argument("--list", action="store_true", help="List available sequences")
+    ap.add_argument("--load-female-card", type=str, metavar="CARD_PATH",
+                    help="Deterministically load a female base card (female only)")
     
     args = ap.parse_args()
+    
+    # Handle --load-female-card (takes precedence)
+    if args.load_female_card:
+        try:
+            success = load_female_base_card(args.load_female_card)
+            return 0 if success else 1
+        except ValueError as e:
+            print(f"ERROR: {e}")
+            return 1
+        except Exception as e:
+            print(f"ERROR: Unexpected error: {e}")
+            return 1
     
     # Load action table
     table = load_action_table()

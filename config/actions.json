@@ -1,7 +1,82 @@
 {
   "_comment": "Calibrated UI automation coordinates for Koikatsu (1920x1080).",
-  "_calibration_method": "Recorded by user via record_coords.py — 11 points mapped to UI actions (2026-09-10 10:00:45).",
-  "_calibration_source": "config/recording_coords.json (user-recorded, 11 points)",
+  "_calibration_method": "Recorded by user via record_coords.py + manual refinement — deterministic female base card workflow (2026-09-19).",
+  "_calibration_source": "User-provided coordinates for female-character card loading workflow.",
+  "_screen_resolution_reference": [1920, 1080],
+  "_note": "All coordinates are in 1920x1080 reference space. ui_automation._map_to_screen() scales to actual display. Current display: 1280x720 (scale factor 0.667).",
+
+  "female_base_card_load": {
+    "description": "Deterministic female base card loading workflow. Launches Koikatsu, opens Character Maker, selects Female, opens Cards menu, selects KKBridge filter, loads the requested base card, clicks Load.",
+    "gender": "female",
+    "actions": [
+      {
+        "type": "click",
+        "x": 515,
+        "y": 675,
+        "button": "left",
+        "description": "Click 'Character Maker' on title screen"
+      },
+      {
+        "type": "delay",
+        "ms": 3000,
+        "description": "Wait for gender selection sub-menu"
+      },
+      {
+        "type": "click",
+        "x": 287,
+        "y": 674,
+        "button": "left",
+        "description": "Click 'Female' on gender selection"
+      },
+      {
+        "type": "delay",
+        "ms": 10000,
+        "description": "Wait for Character Maker to load"
+      },
+      {
+        "type": "click",
+        "x": 310,
+        "y": 23,
+        "button": "left",
+        "description": "Open Cards menu"
+      },
+      {
+        "type": "delay",
+        "ms": 2000,
+        "description": "Wait for cards menu to open"
+      },
+      {
+        "type": "click",
+        "x": 67,
+        "y": 517,
+        "button": "left",
+        "description": "Select KKBridge cards filter/sidebar"
+      },
+      {
+        "type": "delay",
+        "ms": 2000,
+        "description": "Wait for card list to appear"
+      },
+      {
+        "type": "select_base_card",
+        "description": "Select the requested base card (first card in grid at this time)",
+        "note": "TODO: Implement deterministic card selection by card_path. Currently clicks the first card at (592,183)."
+      },
+      {
+        "type": "click",
+        "x": 377,
+        "y": 690,
+        "button": "left",
+        "description": "Click 'Load' button"
+      },
+      {
+        "type": "delay",
+        "ms": 5000,
+        "description": "Wait for card to load"
+      }
+    ]
+  },
+
   "title_to_char_maker": {
     "description": "From title screen → Char Maker → Female",
     "actions": [
