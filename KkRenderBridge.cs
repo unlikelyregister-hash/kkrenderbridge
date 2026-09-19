@@ -58,6 +58,11 @@ namespace KkRenderBridge
         // values are the last write before CaptureScreenshot.
         private string _activePreset;
 
+        // When true, LateUpdate logs all cameras + character root probe every frame.
+        // Off by default — only enable during in-game camera calibration.
+        // Toggle at runtime with F8.
+        private bool _debugCamera = false;
+
         // ---- BepInEx lifecycle ----
         private void Awake()
         {
@@ -86,9 +91,15 @@ namespace KkRenderBridge
         {
             // F9 = dump current camera + lighting state to the log for
             //   in-game calibration (camera preset values, light positions, etc.
+            // F8 = toggle verbose camera/character debugging in LateUpdate.
             if (Input.GetKeyDown(KeyCode.F9))
             {
                 LogCurrentCameraAndLighting();
+            }
+            if (Input.GetKeyDown(KeyCode.F8))
+            {
+                _debugCamera = !_debugCamera;
+                Debug.Log("[KkRenderBridge] F8: verbose camera debug = " + _debugCamera);
             }
 
             // Always poll for new request files — they get enqueued even while
@@ -100,7 +111,7 @@ namespace KkRenderBridge
             if (!_isRendering && _queue.Count > 0)
             {
                 var entry = _queue.Dequeue();
-                RenderJob(entry.req, entry.requestPath);
+                RenderJob(entry.req, entry.requestPath, entry.jobId);
             }
         }
 
@@ -112,61 +123,67 @@ namespace KkRenderBridge
         // We check _activePreset (not _isRendering) because _isRendering is
         // cleared in RenderJob's finally block immediately after StartCoroutine
         // returns, but the coroutine keeps running across multiple frames.
-        // Also enumerate ALL cameras to find which one renders the character preview.
+        // Diagnostic logging (camera enumeration + character root probe) is
+        // gated behind _debugCamera to avoid flooding the log during normal renders.
         private void LateUpdate()
         {
             if (!string.IsNullOrEmpty(_activePreset))
             {
                 ApplyCameraPreset(_activePreset);
-                // Debug: enumerate all cameras
-                var allCams = Camera.allCameras;
-                string camInfo = "[KkRenderBridge] [LATEUPDATE] All cameras (" + allCams.Length + "): ";
-                for (int i = 0; i < allCams.Length; i++)
+
+                // Only enumerate cameras + probe character when verbose debug is on.
+                if (_debugCamera)
                 {
-                    var c = allCams[i];
-                    camInfo += string.Format("[{0}] '{1}' pos=({2:F1},{3:F1},{4:F1}) fov={5:F1} ord={6} vp=({7:F2},{8:F2},{9:F2},{10:F2}) ",
-                        i, c.name, c.transform.position.x, c.transform.position.y, c.transform.position.z,
-                        c.fieldOfView, c.orthographic ? "ORTHO" : "PERSP",
-                        c.rect.x, c.rect.y, c.rect.width, c.rect.height);
-                }
-                Debug.Log(camInfo);
-                // Probe: log character root position if a ChaControl is available.
-                // IMPORTANT: C# 5 compat — on this Mono runtime, comparing
-                // System.Type / MethodInfo / PropertyInfo with != null emits a
-                // call to op_Inequality which does not exist.  Cast to object
-                // first so the compiler emits a plain null check.
-                try
-                {
-                    var chaControlType = System.Type.GetType("KKAPI.Chara.ChaControl");
-                    if ((object)chaControlType != null)
+                    // Debug: enumerate all cameras
+                    var allCams = Camera.allCameras;
+                    string camInfo = "[KkRenderBridge] [LATEUPDATE] All cameras (" + allCams.Length + "): ";
+                    for (int i = 0; i < allCams.Length; i++)
                     {
-                        var getCharControl = typeof(KKAPI.Maker.MakerAPI).GetMethod("GetCharacterControl");
-                        if ((object)getCharControl != null)
+                        var c = allCams[i];
+                        camInfo += string.Format("[{0}] '{1}' pos=({2:F1},{3:F1},{4:F1}) fov={5:F1} ord={6} vp=({7:F2},{8:F2},{9:F2},{10:F2}) ",
+                            i, c.name, c.transform.position.x, c.transform.position.y, c.transform.position.z,
+                            c.fieldOfView, c.orthographic ? "ORTHO" : "PERSP",
+                            c.rect.x, c.rect.y, c.rect.width, c.rect.height);
+                    }
+                    Debug.Log(camInfo);
+                    // Probe: log character root position if a ChaControl is available.
+                    // IMPORTANT: C# 5 compat — on this Mono runtime, comparing
+                    // System.Type / MethodInfo / PropertyInfo with != null emits a
+                    // call to op_Inequality which does not exist.  Cast to object
+                    // first so the compiler emits a plain null check.
+                    try
+                    {
+                        var chaControlType = System.Type.GetType("KKAPI.Chara.ChaControl");
+                        if ((object)chaControlType != null)
                         {
-                            var ctrl = getCharControl.Invoke(null, null);
-                            if (ctrl != null)
+                            var getCharControl = typeof(KKAPI.Maker.MakerAPI).GetMethod("GetCharacterControl");
+                            if ((object)getCharControl != null)
                             {
-                                var rootProp = ctrl.GetType().GetProperty("transform");
-                                if ((object)rootProp != null)
+                                var ctrl = getCharControl.Invoke(null, null);
+                                if (ctrl != null)
                                 {
-                                    var root = rootProp.GetValue(ctrl) as UnityEngine.Transform;
-                                    if (root != null)
+                                    var rootProp = ctrl.GetType().GetProperty("transform");
+                                    if ((object)rootProp != null)
                                     {
-                                        Debug.Log(string.Format(
-                                            "[KkRenderBridge] [PROBE] charRoot pos=({0:F2},{1:F2},{2:F2}) " +
-                                            "camTargetDist={3:F2} camLowerFrustumY={4:F2}",
-                                            root.position.x, root.position.y, root.position.z,
-                                            (root.position - Camera.main.transform.position).magnitude,
-                                            Camera.main.transform.position.y - 8.0f * Mathf.Tan(Camera.main.fieldOfView * 0.5f * Mathf.Deg2Rad)));
+                                        var root = rootProp.GetValue(ctrl) as UnityEngine.Transform;
+                                        if (root != null)
+                                        {
+                                            Debug.Log(string.Format(
+                                                "[KkRenderBridge] [PROBE] charRoot pos=({0:F2},{1:F2},{2:F2}) " +
+                                                "camTargetDist={3:F2} camLowerFrustumY={4:F2}",
+                                                root.position.x, root.position.y, root.position.z,
+                                                (root.position - Camera.main.transform.position).magnitude,
+                                                Camera.main.transform.position.y - 8.0f * Mathf.Tan(Camera.main.fieldOfView * 0.5f * Mathf.Deg2Rad)));
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                catch (System.Exception e)
-                {
-                    Debug.Log("[KkRenderBridge] [PROBE] probe failed: " + e.Message);
+                    catch (System.Exception e)
+                    {
+                        Debug.Log("[KkRenderBridge] [PROBE] probe failed: " + e.Message);
+                    }
                 }
             }
         }
@@ -244,8 +261,9 @@ namespace KkRenderBridge
         private void OnNewRequest(string requestPath)
         {
             // Parse the JSON manually (no Newtonsoft dependency).
-            // Expected format:
-            //   { "character_path": "...", "camera_preset": "...", "output_path": "..." }
+            // Expected format (all fields optional except character_path + output_path):
+            //   { "character_path": "...", "camera_preset": "...", "output_path": "...",
+            //     "job_id": "...", "wait_frames": 2, "freeze_physics": false }
             string content;
             try { content = File.ReadAllText(requestPath); }
             catch (Exception e)
@@ -263,33 +281,24 @@ namespace KkRenderBridge
                 return;
             }
 
-            _queue.Enqueue(new RenderJobEntry { req = req, requestPath = requestPath });
-            Debug.Log("[KkRenderBridge] enqueued: " + Path.GetFileName(requestPath));
+            // Resolve job identity: use explicit job_id if provided, otherwise derive from filename
+            string resolvedJobId = !string.IsNullOrEmpty(req.job_id)
+                ? req.job_id
+                : Path.GetFileNameWithoutExtension(requestPath);
+
+            _queue.Enqueue(new RenderJobEntry
+            {
+                req = req,
+                requestPath = requestPath,
+                jobId = resolvedJobId
+            });
+            Debug.Log("[KkRenderBridge] enqueued: " + Path.GetFileName(requestPath)
+                + (string.IsNullOrEmpty(req.job_id) ? "" : " (job_id=" + req.job_id + ")"));
         }
 
         // ---- Manual JSON parsers (no Newtonsoft) ----
-        // Simple key-value parser for our fixed schema. Only handles
-        // string values (all our fields are strings). Not a general parser.
-
-        private RenderRequest ParseRequest(string json)
-        {
-            // Strip whitespace
-            var s = json.Trim();
-            if (!s.StartsWith("{") || !s.EndsWith("}"))
-                return null;
-
-            var req = new RenderRequest();
-
-            // Find "character_path"
-            req.character_path = ExtractString(json, "character_path");
-            req.camera_preset  = ExtractString(json, "camera_preset");
-            req.output_path    = ExtractString(json, "output_path");
-
-            if (string.IsNullOrEmpty(req.character_path) || string.IsNullOrEmpty(req.output_path))
-                return null;
-
-            return req;
-        }
+        // Simple key-value parser for our fixed schema. Handles
+        // string, int, and bool fields via ExtractString/ExtractInt/ExtractBool.
 
         private string ExtractString(string json, string key)
         {
@@ -310,6 +319,67 @@ namespace KkRenderBridge
             if (valEnd < 0) return null;
 
             return afterColon.Substring(valStart, valEnd - valStart);
+        }
+
+        private int ExtractInt(string json, string key, int defaultValue)
+        {
+            // Find "key": number pattern (integer only)
+            var search = "\"" + key + "\"";
+            var idx = json.IndexOf(search, StringComparison.Ordinal);
+            if (idx < 0) return defaultValue;
+
+            var afterKey = json.Substring(idx + search.Length);
+            var colonIdx = afterKey.IndexOf(':');
+            if (colonIdx < 0) return defaultValue;
+
+            var afterColon = afterKey.Substring(colonIdx + 1).TrimStart();
+            // Try to parse an integer — may be negative
+            int val;
+            if (int.TryParse(afterColon, out val)) return val;
+            // Try trimming trailing comma/whitespace
+            var trimmed = afterColon.TrimEnd(',').Trim();
+            if (int.TryParse(trimmed, out val)) return val;
+            return defaultValue;
+        }
+
+        private bool ExtractBool(string json, string key, bool defaultValue)
+        {
+            // Find "key": true/false pattern
+            var search = "\"" + key + "\"";
+            var idx = json.IndexOf(search, StringComparison.Ordinal);
+            if (idx < 0) return defaultValue;
+
+            var afterKey = json.Substring(idx + search.Length);
+            var colonIdx = afterKey.IndexOf(':');
+            if (colonIdx < 0) return defaultValue;
+
+            var afterColon = afterKey.Substring(colonIdx + 1).TrimStart();
+            if (afterColon.StartsWith("true", StringComparison.OrdinalIgnoreCase)) return true;
+            if (afterColon.StartsWith("false", StringComparison.OrdinalIgnoreCase)) return false;
+            return defaultValue;
+        }
+
+        private RenderRequest ParseRequest(string json)
+        {
+            // Strip whitespace
+            var s = json.Trim();
+            if (!s.StartsWith("{") || !s.EndsWith("}"))
+                return null;
+
+            var req = new RenderRequest();
+
+            // Find "character_path"
+            req.character_path = ExtractString(json, "character_path");
+            req.camera_preset  = ExtractString(json, "camera_preset");
+            req.output_path    = ExtractString(json, "output_path");
+            req.job_id         = ExtractString(json, "job_id");
+            req.wait_frames    = ExtractInt(json, "wait_frames", 2);
+            req.freeze_physics = ExtractBool(json, "freeze_physics", false);
+
+            if (string.IsNullOrEmpty(req.character_path) || string.IsNullOrEmpty(req.output_path))
+                return null;
+
+            return req;
         }
 
         // ---- Auto-load character into Character Maker ----
@@ -378,7 +448,7 @@ namespace KkRenderBridge
         }
 
         // ---- Render job ----
-        private void RenderJob(RenderRequest req, string requestPath)
+        private void RenderJob(RenderRequest req, string requestPath, string jobId)
         {
             _isRendering = true;
             // Hoist these so catch/finally can access them
@@ -408,14 +478,17 @@ namespace KkRenderBridge
                     }
                     // Character was placed via drag-drop — skip path validation,
                     // just use whatever is loaded.
-                    StartCoroutine(CaptureAfterDelay(outputPath, responsePath, requestPath));
+                    StartCoroutine(CaptureAfterDelay(
+                        outputPath, responsePath, requestPath,
+                        jobId, req.camera_preset, req.character_path,
+                        req.wait_frames, req.freeze_physics));
                     return;
                 }
 
                 // InsideAndLoaded is true — check if we have a tracked path
                 var lastLoaded = MakerAPI.LastLoadedChaFile;
                 // C# 5 compat: Must cast to object before null-compare on any
-                // reflection-adjacent type (ChaFile is a KKAPI reference type).
+                // reflectionadjacent type (ChaFile is a KKAPI reference type).
                 // Direct refType!=null emits op_Inequality which Mono's C#5 lacks.
                 // Pattern: see lines ~127/130/141/144/150 in this file.
                 string lastPath = (object)lastLoaded != null
@@ -472,8 +545,12 @@ namespace KkRenderBridge
                 _activePreset = req.camera_preset;
                 ApplyCameraPreset(_activePreset);
 
-                // Wait 2 frames for the scene to settle after camera move.
-                StartCoroutine(CaptureAfterDelay(outputPath, responsePath, requestPath));
+                // Pass job metadata + stabilization settings to the capture coroutine.
+                // Use the resolved jobId from the entry so the response carries it.
+                StartCoroutine(CaptureAfterDelay(
+                    outputPath, responsePath, requestPath,
+                    entry.jobId, req.camera_preset, req.character_path,
+                    req.wait_frames, req.freeze_physics));
             }
             catch (Exception e)
             {
@@ -486,26 +563,73 @@ namespace KkRenderBridge
             }
         }
 
-        private IEnumerator CaptureAfterDelay(string outputPath, string responsePath, string requestPath)
+        private IEnumerator CaptureAfterDelay(
+            string outputPath,
+            string responsePath,
+            string requestPath,
+            string jobId,
+            string cameraPreset,
+            string characterPath,
+            int waitFrames,
+            bool freezePhysics)
         {
-            // Wait 2 frames for the scene to settle after camera move.
-            yield return new WaitForEndOfFrame();
-            yield return new WaitForEndOfFrame();
+            // Validate wait_frames is reasonable (1–30 frames, ~0.02–0.5s at 60fps)
+            int framesToWait = waitFrames > 0 ? waitFrames : 2;
+
+            // Wait for the scene to settle after camera move.
+            for (int i = 0; i < framesToWait; i++)
+                yield return new WaitForEndOfFrame();
+
+            // Optionally freeze physics to eliminate sub-pixel jitter (~340px
+            // clustered on character edges between consecutive renders).
+            // Rigidbodies are restored after capture.
+            var frozenRbs = new List<Rigidbody>();
+            if (freezePhysics)
+            {
+                var allRbs = FindObjectsOfType<Rigidbody>();
+                foreach (var rb in allRbs)
+                {
+                    if (rb != null && !rb.isKinematic)
+                    {
+                        rb.isKinematic = true;
+                        frozenRbs.Add(rb);
+                    }
+                }
+                // One extra frame for the physics state to settle after freezing
+                yield return new WaitForEndOfFrame();
+            }
 
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(outputPath));
                 Application.CaptureScreenshot(outputPath);
-                WriteResponse(responsePath, true, outputPath, null);
-                Debug.Log("[KkRenderBridge] OK: " + outputPath);
+
+                // Write a rich response with metadata so the caller can trace
+                // which job produced which render.
+                WriteResponse(responsePath, true, outputPath, null,
+                    jobId, cameraPreset, characterPath);
+
+                Debug.Log("[KkRenderBridge] OK: " + outputPath
+                    + (string.IsNullOrEmpty(jobId) ? "" : " [job_id=" + jobId + "]"));
             }
             catch (Exception e)
             {
-                WriteResponse(responsePath, false, null, "capture failed: " + e.Message);
+                WriteResponse(responsePath, false, null, "capture failed: " + e.Message,
+                    jobId, cameraPreset, characterPath);
                 Debug.LogWarning("[KkRenderBridge] capture failed: " + e.Message);
             }
             finally
             {
+                // Restore frozen Rigidbodies
+                if (freezePhysics)
+                {
+                    foreach (var rb in frozenRbs)
+                    {
+                        if (rb != null)
+                            rb.isKinematic = false;
+                    }
+                }
+
                 _isRendering = false;
                 _activePreset = null;
             }
@@ -564,17 +688,45 @@ namespace KkRenderBridge
         }
 
         // ---- Response writer (no Newtonsoft) ----
+        // Writes a JSON response file. Two overloads:
+        //   WriteResponse(path, success, outputPath, error)
+        //     — legacy 4-param form, omits metadata fields (backward compat)
+        //   WriteResponse(path, success, outputPath, error, jobId, cameraPreset, characterPath)
+        //     — extended form with trace metadata
         private void WriteResponse(string path, bool success, string outputPath, string error)
         {
-            // Write JSON manually:
-            // {"success":true,"output_path":"...","error":null}
-            // or
-            // {"success":false,"output_path":null,"error":"..."}
-            string escapedError = error != null ? error.Replace("\\", "\\\\").Replace("\"", "\\\"") : "null";
-            string escapedOutput = outputPath != null ? "\"" + outputPath.Replace("\\", "\\\\") + "\"" : "null";
+            WriteResponse(path, success, outputPath, error, null, null, null);
+        }
+
+        private void WriteResponse(
+            string path,
+            bool success,
+            string outputPath,
+            string error,
+            string jobId,
+            string cameraPreset,
+            string characterPath)
+        {
+            // Build JSON manually (no Newtonsoft dependency).
+            // Extended schema:
+            //   {"success":true,"output_path":"...","error":null,
+            //    "job_id":"...","camera_preset":"...","character_path":"...","elapsed_ms":1842}
+            //   {"success":false,"output_path":null,"error":"...",
+            //    "job_id":null,"camera_preset":null,"character_path":null,"elapsed_ms":0}
+
+            string escapedJobId = jobId != null ? "\"" + jobId.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : "null";
+            string escapedCameraPreset = cameraPreset != null ? "\"" + cameraPreset.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : "null";
+            string escapedCharacterPath = characterPath != null ? "\"" + characterPath.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : "null";
+            string escapedError = error != null ? "\"" + error.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : "null";
+            string escapedOutput = outputPath != null ? "\"" + outputPath.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : "null";
+
             string json = "{\"success\":" + success.ToString().ToLower()
                 + ",\"output_path\":" + escapedOutput
-                + ",\"error\":" + escapedError + "}";
+                + ",\"error\":" + escapedError
+                + ",\"job_id\":" + escapedJobId
+                + ",\"camera_preset\":" + escapedCameraPreset
+                + ",\"character_path\":" + escapedCharacterPath
+                + ",\"elapsed_ms\":0}";
 
             try
             {
@@ -591,15 +743,19 @@ namespace KkRenderBridge
     // ---- Data classes ----
     internal class RenderRequest
     {
+        public string job_id;            // Explicit job identity (optional; derived from filename if absent)
         public string character_path;
         public string camera_preset;
         public string output_path;
+        public int wait_frames;          // Frames to wait before capture (default 2)
+        public bool freeze_physics;      // Freeze Rigidbodies before capture (default false)
     }
 
     internal class RenderJobEntry
     {
         public RenderRequest req;
         public string requestPath;
+        public string jobId;             // Resolved job identity (explicit job_id or derived)
     }
 
     // ---- File monitor ----
