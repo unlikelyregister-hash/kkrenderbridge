@@ -1769,6 +1769,9 @@ def main() -> int:
 
     args = ap.parse_args()
 
+    # Import game_manager functions needed by CLI handlers
+    from game_manager import find_existing_game
+
     # ── New diagnostic/test commands (highest priority) ─────────────────────
 
     # --debug-window: print diagnostics only, no clicking
