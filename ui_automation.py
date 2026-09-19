@@ -502,58 +502,78 @@ def bring_window_to_front(hwnd: int = None, verbose: bool = True) -> bool:
 
 
 def _set_foreground_hwnd(hwnd: int, verbose: bool = True) -> bool:
-    """Bring a window to the foreground, working around Windows foreground lock.
+    """Bring a window to the foreground with a robust fallback chain.
 
-    Uses the ALT-key simulation trick when SetForegroundWindow alone fails.
+    Windows foreground lock blocks background processes from stealing focus.
+    This tries multiple strategies:
+
+    1. Direct SetForegroundWindow
+    2. AttachThreadInput + SetForegroundWindow (classic workaround)
+    3. ALT-key toggle to satisfy foreground lock rules, then SetForegroundWindow
 
     Args:
         hwnd: Window handle to bring to front.
-        verbose: Print progress messages.
+        verbose: Print which strategy succeeded/failed.
 
     Returns:
         True if the window is now the foreground window.
     """
     if verbose:
-        print(f"  Brining window 0x{hwnd:X} to foreground...")
+        print(f"  [FOREGROUND] target=0x{hwnd:X}")
 
-    # Try direct first
-    result = win32gui.SetForegroundWindow(hwnd)
+    # ── 1. Direct ──────────────────────────────────────────────────────────
     if verbose:
-        print(f"  SetForegroundWindow returned: {result}")
-    if result:
-        time.sleep(0.3)
-        fg = win32gui.GetForegroundWindow()
-        if fg == hwnd:
+        print("  [FOREGROUND] try 1: direct SetForegroundWindow")
+    if user32.SetForegroundWindow(hwnd):
+        time.sleep(0.25)
+        if user32.GetForegroundWindow() == hwnd:
             if verbose:
-                print(f"  OK: Window 0x{hwnd:X} is now foreground")
+                print("  [FOREGROUND] OK: direct succeeded")
             return True
-        else:
-            if verbose:
-                fg_title = win32gui.GetWindowText(fg) if fg else "None"
-                print(f"  NOT foreground — foreground is 0x{fg:X} ('{fg_title}')")
+        if verbose:
+            print("  [FOREGROUND] direct returned True but not foreground — retrying")
 
-    # Fallback: ALT-key toggle to bypass foreground lock
+    # ── 2. AttachThreadInput ───────────────────────────────────────────────
     if verbose:
-        print("  ALT-key toggle fallback...")
+        print("  [FOREGROUND] try 2: AttachThreadInput + SetForegroundWindow")
+    curr_hwnd = user32.GetForegroundWindow()
+    curr_pid = ctypes.wintypes.DWORD()
+    target_pid = ctypes.wintypes.DWORD()
+    user32.GetWindowThreadProcessId(curr_hwnd, ctypes.byref(curr_pid))
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid))
+
+    if user32.AttachThreadInput(curr_pid, target_pid, True):
+        user32.SetForegroundWindow(hwnd)
+        user32.AttachThreadInput(curr_pid, target_pid, False)
+        time.sleep(0.25)
+        if user32.GetForegroundWindow() == hwnd:
+            if verbose:
+                print("  [FOREGROUND] OK: AttachThreadInput succeeded")
+            return True
+
+    # ── 3. ALT-key toggle ──────────────────────────────────────────────────
+    if verbose:
+        print("  [FOREGROUND] try 3: ALT-key toggle + SetForegroundWindow")
     VK_MENU = 0x12
     KEYEVENTF_KEYUP = 0x0002
-    ctypes.windll.user32.keybd_event(VK_MENU, 0, 0, 0)
+    user32.keybd_event(VK_MENU, 0, 0, 0)      # ALT down
     time.sleep(0.05)
-    ctypes.windll.user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+    user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)  # ALT up
     time.sleep(0.1)
-    win32gui.SetForegroundWindow(hwnd)
-    time.sleep(0.3)
-    fg = win32gui.GetForegroundWindow()
-    if fg == hwnd:
-        if verbose:
-            print(f"  OK: Window 0x{hwnd:X} is now foreground (via ALT toggle)")
-        return True
-    else:
-        if verbose:
-            fg_title = win32gui.GetWindowText(fg) if fg else "None"
-            print(f"  FAILED: Window 0x{hwnd:X} is NOT foreground")
-            print(f"  Foreground is 0x{fg:X} ('{fg_title}')")
-        return False
+    if user32.SetForegroundWindow(hwnd):
+        time.sleep(0.25)
+        if user32.GetForegroundWindow() == hwnd:
+            if verbose:
+                print("  [FOREGROUND] OK: ALT toggle succeeded")
+            return True
+
+    # ── All strategies failed ──────────────────────────────────────────────
+    fg = user32.GetForegroundWindow()
+    fg_title = win32gui.GetWindowText(fg) if fg else "None"
+    if verbose:
+        print(f"  [FOREGROUND] FAILED: target=0x{hwnd:X} not foreground")
+        print(f"  [FOREGROUND]   current foreground=0x{fg:X} ('{fg_title}')")
+    return False
 
 
 # ── Windows API helpers ──────────────────────────────────────────────────────
@@ -676,18 +696,19 @@ def mouse_move(x: int, y: int) -> None:
 def mouse_click(
     x: int, y: int, button: str = "left",
     hwnd: int = None, log: bool = True,
+    use_send_input: bool = True,
 ) -> Tuple[int, int]:
     """Move to position and click.
 
-    x, y are in 1920x1080 reference coordinates — they are mapped to the
-    game window's client area for accurate clicking.  If the game window
-    cannot be found, falls back to global screen-scale mapping.
+    Uses SendInput for reliable mouse clicks (works better with Unity/Koikatsu
+    than the deprecated mouse_event).  Optionally falls back to mouse_event.
 
     Args:
         x, y: Reference coordinates in 1920x1080 space.
         button: Mouse button ('left', 'right', 'middle').
         hwnd: Target window handle (optional).
         log: Print diagnostic info.
+        use_send_input: Use SendInput (True) or mouse_event (False).
 
     Returns:
         (screen_x, screen_y) — the actual screen coordinates clicked.
@@ -710,33 +731,84 @@ def mouse_click(
         print(f"  [CLICK] screen=({screen_x},{screen_y})")
         if used_hwnd:
             print(f"  [CLICK] target HWND=0x{used_hwnd:X}")
-        # Get cursor position before moving
         cur_x, cur_y = get_cursor_pos()
         print(f"  [CLICK] cursor before move: ({cur_x},{cur_y})")
+        print(f"  [CLICK] input method: {'SendInput' if use_send_input else 'mouse_event'}")
 
     mouse_move(screen_x, screen_y)
-    time.sleep(0.05)
 
-    if button == "left":
-        ctypes.windll.user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+    # Verify the cursor actually moved to the target
+    moved_x, moved_y = get_cursor_pos()
+    cursor_moved = (moved_x == screen_x and moved_y == screen_y)
+    if log:
+        print(f"  [CLICK] cursor after move: ({moved_x},{moved_y})")
+        print(f"  [CLICK] cursor landed on target: {cursor_moved}")
+    if not cursor_moved:
+        if log:
+            print(f"  [CLICK] WARNING: cursor did not reach target — retrying once")
+        mouse_move(screen_x, screen_y)
         time.sleep(0.05)
-        ctypes.windll.user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-    elif button == "right":
-        ctypes.windll.user32.mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
-        time.sleep(0.05)
-        ctypes.windll.user32.mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
-    elif button == "middle":
-        ctypes.windll.user32.mouse_event(MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0, 0)
-        time.sleep(0.05)
-        ctypes.windll.user32.mouse_event(MOUSEEVENTF_MIDDLEUP, 0, 0, 0, 0)
+        moved_x, moved_y = get_cursor_pos()
+        cursor_moved = (moved_x == screen_x and moved_y == screen_y)
+        if log:
+            print(f"  [CLICK] retry: cursor after move: ({moved_x},{moved_y})")
+            print(f"  [CLICK] cursor landed on target: {cursor_moved}")
+
+    time.sleep(0.03)
+
+    if use_send_input:
+        _mouse_click_send_input(button)
+    else:
+        _mouse_click_mouse_event(button)
 
     if log:
-        # Verify cursor landed where we expected
+        print(f"  [CLICK] button={button} — click sent")
         after_x, after_y = get_cursor_pos()
         print(f"  [CLICK] cursor after click: ({after_x},{after_y})")
-        print(f"  [CLICK] button={button}")
 
     return (screen_x, screen_y)
+
+
+def _mouse_click_send_input(button: str) -> None:
+    """Click using SendInput (more reliable for Unity/Koikatsu)."""
+    btn = {
+        "left":   (0x0002, 0x0004),
+        "right":  (0x0008, 0x0010),
+        "middle": (0x0020, 0x0040),
+    }[button]
+    down_flag, up_flag = btn
+    extra = ctypes.wintypes.ULONG(0)
+
+    # Mouse down
+    mi = ctypes.wintypes.MOUSEINPUT()
+    mi.dx = 0
+    mi.dy = 0
+    mi.mouseData = 0
+    mi.dwFlags = down_flag
+    mi.dwExtraInfo = ctypes.pointer(extra)
+    mi.time = 0
+    ii = ctypes.wintypes.INPUT()
+    ii.type = 0  # INPUT_MOUSE
+    ii.mi = mi
+    user32.SendInput(1, ctypes.byref(ii), ctypes.sizeof(ii))
+    time.sleep(0.03)
+
+    # Mouse up
+    mi.dwFlags = up_flag
+    user32.SendInput(1, ctypes.byref(ii), ctypes.sizeof(ii))
+
+
+def _mouse_click_mouse_event(button: str) -> None:
+    """Click using mouse_event (legacy fallback)."""
+    btn = {
+        "left":   (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        "right":  (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    }[button]
+    down_flag, up_flag = btn
+    ctypes.windll.user32.mouse_event(down_flag, 0, 0, 0, 0)
+    time.sleep(0.03)
+    ctypes.windll.user32.mouse_event(up_flag, 0, 0, 0, 0)
 
 
 def mouse_drag(
