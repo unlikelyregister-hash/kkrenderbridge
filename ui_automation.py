@@ -27,6 +27,14 @@ import win32con
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+# user32 and kernel32 via ctypes for SendInput, foreground, etc.
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+
+# ── configurable paths ──────────────────────────────────────────────────────
+GAME_DIR = Path(r"C:\Games\Koikatsu")
+GAME_EXE = GAME_DIR / "Koikatu.exe"
+
 # ── Windows API constants ────────────────────────────────────────────────────
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -227,38 +235,24 @@ def find_game_process() -> Optional[int]:
     return get_game_pid()
 
 
-def find_game_window() -> Optional[int]:
-    """Find Koikatsu game window handle.
-
-    Enumerates all top-level windows and returns the first one whose title
-    contains 'Koikatsu'.
-
-    Returns:
-        HWND of the game window, or None if not found.
-    """
-    def enum_callback(hwnd, _):
-        if win32gui.IsWindowVisible(hwnd):
-            title = win32gui.GetWindowText(hwnd)
-            if "Koikatsu" in title:
-                result.append((hwnd, title))
-    # Use closure variable trick to collect results
-    result = []
-    win32gui.EnumWindows(enum_callback, None)
-    return result[0][0] if result else None
-
-
 def find_game_windows_all() -> List[Tuple[int, str]]:
-    """Find ALL Koikatsu windows.
+    """Find ALL Koikatsu windows (visible and minimized).
 
     Returns:
-        List of (hwnd, title) tuples for every visible Koikatsu window.
+        List of (hwnd, title) tuples for every Koikatsu/Koikatu window.
     """
-    results = []
-    def enum_callback(hwnd, _):
-        if win32gui.IsWindowVisible(hwnd):
-            title = win32gui.GetWindowText(hwnd)
-            if "Koikatsu" in title:
-                results.append((hwnd, title))
+    results: List[Tuple[int, str]] = []
+
+    def enum_callback(hwnd: int, _: Any) -> None:
+        if not win32gui.IsWindow(hwnd):
+            return
+        title = win32gui.GetWindowText(hwnd)
+        cls = win32gui.GetClassName(hwnd)
+        title_match = ("Koikatsu" in title) or ("Koikatu" in title)
+        class_match = ("UnityWndClass" in cls) or ("UnityWndClass" == cls)
+        if title_match or class_match:
+            results.append((hwnd, title))
+
     win32gui.EnumWindows(enum_callback, None)
     return results
 
@@ -501,6 +495,55 @@ def bring_window_to_front(hwnd: int = None, verbose: bool = True) -> bool:
     return _set_foreground_hwnd(hwnd, verbose=verbose)
 
 
+def _restore_window_if_minimized(hwnd: int, verbose: bool = True) -> bool:
+    """Restore a minimized window before attempting to set foreground.
+
+    Windows foreground lock often blocks SetForegroundWindow for minimized
+    windows.  This restores the window using SW_SHOWNA / ShowWindow.
+
+    Args:
+        hwnd: Window handle.
+        verbose: Print progress.
+
+    Returns:
+        True if the window was restored (or was already restored).
+    """
+    if not hwnd:
+        return False
+    SW_SHOWNA = 8  # Show window normally without changing focus
+    SW_RESTORE = 9  # Restore from minimized/maximized
+    GWL_STYLE = -16
+    WS_MINIMIZE = 0x10000000
+
+    try:
+        style = win32gui.GetWindowLong(hwnd, GWL_STYLE)
+    except Exception:
+        style = 0
+
+    minimized = bool(style & WS_MINIMIZE)
+    if not minimized:
+        if verbose:
+            print("  [RESTORE] Window not minimized, skipping")
+        return True
+
+    if verbose:
+        print("  [RESTORE] Window is minimized — restoring...")
+    try:
+        # First show without activating (SW_SHOWNA)
+        win32gui.ShowWindow(hwnd, SW_SHOWNA)
+        time.sleep(0.05)
+        # Then restore (SW_RESTORE) to get it to normal state
+        win32gui.ShowWindow(hwnd, SW_RESTORE)
+        time.sleep(0.1)
+        if verbose:
+            print("  [RESTORE] Window restored")
+        return True
+    except Exception as e:
+        if verbose:
+            print(f"  [RESTORE] Failed to restore: {e}")
+        return False
+
+
 def _set_foreground_hwnd(hwnd: int, verbose: bool = True) -> bool:
     """Bring a window to the foreground with a robust fallback chain.
 
@@ -647,13 +690,15 @@ def _map_to_screen(x1080: int, y1080: int) -> Tuple[int, int]:
     return (int(x1080 * sx), int(y1080 * sy))
 
 
-def _set_foreground_hwnd(hwnd: int) -> bool:
+def _set_foreground_hwnd(hwnd: int, verbose: bool = True) -> bool:
     """Bring a window to the foreground, working around Windows foreground lock.
 
     Uses the ALT-key simulation trick when SetForegroundWindow alone fails.
     """
+    if verbose:
+        print(f"  [FOREGROUND] target=0x{hwnd:X}")
     # Try direct first
-    result = win32gui.SetForegroundWindow(hwnd)
+    result = user32.SetForegroundWindow(hwnd)
     if result:
         time.sleep(0.3)
         fg = win32gui.GetForegroundWindow()
@@ -663,9 +708,9 @@ def _set_foreground_hwnd(hwnd: int) -> bool:
     # Fallback: ALT-key toggle to bypass foreground lock
     VK_MENU = 0x12
     KEYEVENTF_KEYUP = 0x0002
-    ctypes.windll.user32.keybd_event(VK_MENU, 0, 0, 0)
+    user32.keybd_event(VK_MENU, 0, 0, 0)
     time.sleep(0.05)
-    ctypes.windll.user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+    user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
     time.sleep(0.1)
     win32gui.SetForegroundWindow(hwnd)
     time.sleep(0.3)
@@ -681,7 +726,7 @@ def bring_window_to_front() -> bool:
     hwnd = find_game_window()
     if not hwnd:
         return False
-    return _set_foreground_hwnd(hwnd)
+    return _set_foreground_hwnd(hwnd, verbose=False)
 
 
 def mouse_move(x: int, y: int) -> None:
@@ -771,23 +816,43 @@ def mouse_click(
 
 def _mouse_click_send_input(button: str) -> None:
     """Click using SendInput (more reliable for Unity/Koikatsu)."""
+
+    # Define structures explicitly (ctypes.wintypes doesn't expose MOUSEINPUT on all platforms)
+    PUL = ctypes.POINTER(ctypes.c_ulong)
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", ctypes.c_long),
+            ("dy", ctypes.c_long),
+            ("mouseData", ctypes.c_uint),
+            ("dwFlags", ctypes.c_ushort),
+            ("time", ctypes.c_ulong),
+            ("dwExtraInfo", PUL),
+        ]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [
+            ("type", ctypes.c_ulong),
+            ("mi", MOUSEINPUT),
+        ]
+
     btn = {
         "left":   (0x0002, 0x0004),
         "right":  (0x0008, 0x0010),
         "middle": (0x0020, 0x0040),
     }[button]
     down_flag, up_flag = btn
-    extra = ctypes.wintypes.ULONG(0)
 
     # Mouse down
-    mi = ctypes.wintypes.MOUSEINPUT()
+    mi = MOUSEINPUT()
     mi.dx = 0
     mi.dy = 0
     mi.mouseData = 0
     mi.dwFlags = down_flag
-    mi.dwExtraInfo = ctypes.pointer(extra)
     mi.time = 0
-    ii = ctypes.wintypes.INPUT()
+    extra = ctypes.c_ulong(0)
+    mi.dwExtraInfo = ctypes.cast(ctypes.pointer(extra), PUL)
+    ii = INPUT()
     ii.type = 0  # INPUT_MOUSE
     ii.mi = mi
     user32.SendInput(1, ctypes.byref(ii), ctypes.sizeof(ii))
@@ -947,24 +1012,34 @@ def key_combination(keys: List[str]) -> None:
 # ── Window management ────────────────────────────────────────────────────────
 
 def find_game_window() -> Optional[int]:
-    """Find Koikatsu game window handle."""
-    def enum_callback(hwnd, _):
-        if win32gui.IsWindowVisible(hwnd):
-            title = win32gui.GetWindowText(hwnd)
-            if "Koikatsu" in title or "Koikatsu" in title:
-                result.append(hwnd)
-    
-    result = []
+    """Find Koikatsu game window handle.
+
+    Enumerates all top-level windows and matches by title (Koikatsu or Koikatu)
+    or window class (UnityWndClass).  Includes minimized windows — the
+    BetterRepack RX18 Unity window may be minimized.
+
+    Returns:
+        HWND of the game window, or None if not found.
+    """
+    result: List[int] = []
+
+    def enum_callback(hwnd: int, _: Any) -> None:
+        if not win32gui.IsWindow(hwnd):
+            return
+        title = win32gui.GetWindowText(hwnd)
+        cls = win32gui.GetClassName(hwnd)
+        title_match = ("Koikatsu" in title) or ("Koikatu" in title)
+        class_match = ("UnityWndClass" in cls) or ("UnityWndClass" == cls)
+        if title_match or class_match:
+            result.append(hwnd)
+
     win32gui.EnumWindows(enum_callback, None)
+    # Prefer a visible one if multiple exist
+    for hwnd in result:
+        if win32gui.IsWindowVisible(hwnd):
+            return hwnd
     return result[0] if result else None
 
-
-def get_game_window_rect() -> Optional[Tuple[int, int, int, int]]:
-    """Get game window position and size (left, top, right, bottom)."""
-    hwnd = find_game_window()
-    if hwnd:
-        return win32gui.GetWindowRect(hwnd)
-    return None
 
 
 def get_cursor_pos() -> Tuple[int, int]:
@@ -1614,9 +1689,14 @@ def _ensure_koikatsu_ready(
         if hwnd:
             if verbose:
                 print(f"[GAME] Bringing window to foreground...")
-            if not _set_foreground_hwnd(hwnd, verbose=verbose):
-                print(f"[GAME] WARNING: Could not bring window to foreground")
-                # Continue anyway — the click might still work
+
+                # Step A: Restore if minimized
+                _restore_window_if_minimized(hwnd, verbose=verbose)
+
+                # Step B: Try foreground
+                if not _set_foreground_hwnd(hwnd, verbose=verbose):
+                    print(f"[GAME] WARNING: Could not bring window to foreground")
+                    # Continue anyway — the click might still work
     else:
         print("[GAME] No existing Koikatsu instance found.")
         if not launch_if_needed:
@@ -1773,6 +1853,106 @@ def _cleanup_game_instances(verbose: bool = True) -> None:
     print("[CLEANUP] The automation will reuse the first instance it finds.")
 
 
+    # ── process enumeration (detection investigation) ─────────────────────────
+
+def _enum_all_processes() -> list[dict]:
+    """Enumerate all running processes with executable info.
+
+    Tries psutil first (most reliable), falls back to wmic (legacy).
+
+    Uses no Name filter so we can discover whatever is actually
+    running.  Returns a list of dicts with pid, name, path, cmdline.
+    """
+    # Try psutil first
+    try:
+        import psutil
+        procs = []
+        for proc in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+            try:
+                info = proc.info
+                procs.append({
+                    "ProcessId": str(info["pid"]),
+                    "Name": info["name"] or "",
+                    "ExecutablePath": info["exe"] or "",
+                    "Commandline": " ".join(info["cmdline"]) if info["cmdline"] else "",
+                })
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        if procs:
+            return procs
+    except ImportError:
+        pass
+
+    # Fallback: wmic
+    procs = []
+    try:
+        r = subprocess.run(
+            ["wmic", "process", "get", "ProcessId,Name,ExecutablePath,Commandline",
+             "/format:list"],
+            capture_output=True, text=True, timeout=15,
+        )
+        current = {}
+        for line in r.stdout.splitlines():
+            line = line.strip()
+            if not line or line.startswith("Node"):
+                continue
+            if "=" in line:
+                key, val = line.split("=", 1)
+                current[key.strip()] = val.strip()
+                if key.strip() == "Commandline":
+                    procs.append(dict(current))
+                    current = {}
+    except Exception as e:
+        print(f"  [WARN] process enumeration failed: {e}", file=sys.stderr)
+    return procs
+
+
+def _enum_visible_windows() -> list[dict]:
+    """Enumerate all visible top-level windows with their info.
+
+    Returns a list of dicts with hwnd, title, class, pid, visible, minimized.
+    """
+    results = []
+
+    try:
+        import win32gui
+    except ImportError:
+        return results
+
+    def enum_callback(hwnd, _):
+        visible = win32gui.IsWindowVisible(hwnd)
+        if not visible:
+            return
+        title = win32gui.GetWindowText(hwnd)
+        cls = win32gui.GetWindowText(hwnd)  # fallback
+        try:
+            cls = win32gui.GetClassName(hwnd)
+        except Exception:
+            pass
+        # GetWindowThreadProcessId returns (thread_id, process_id)
+        try:
+            tid, pid = win32gui.GetWindowThreadProcessId(hwnd)
+        except Exception:
+            tid, pid = 0, 0
+        GWL_STYLE = -16
+        try:
+            style = win32gui.GetWindowLong(hwnd, GWL_STYLE)
+            minimized = bool(style & 0x10000000)  # WS_MINIMIZE
+        except Exception:
+            minimized = False
+        results.append({
+            "hwnd": hwnd,
+            "title": title,
+            "class": cls,
+            "pid": pid,
+            "visible": visible,
+            "minimized": minimized,
+        })
+
+    win32gui.EnumWindows(enum_callback, None)
+    return results
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 def main() -> int:
@@ -1821,6 +2001,12 @@ def main() -> int:
         help="List all running Koikatsu instances and report how many extra ones exist.",
     )
     ap.add_argument(
+        "--debug-processes",
+        action="store_true",
+        help="Enumerate ALL running processes and visible windows to diagnose why "
+             "Koikatsu detection fails (BetterRepack RX18 compatibility). Does NOT click.",
+    )
+    ap.add_argument(
         "--load-female-card", type=str, metavar="CARD_PATH",
         help="Deterministically load a female base card (female only). "
              "Uses the full workflow: launch → CM → female → cards → KKBridge → load.",
@@ -1845,6 +2031,135 @@ def main() -> int:
     from game_manager import find_existing_game
 
     # ── New diagnostic/test commands (highest priority) ─────────────────────
+
+    # --debug-processes: enumerate what's actually running (detection investigation)
+    if args.debug_processes:
+        print("=" * 60)
+        print("  Koikatsu Detection Investigation")
+        print("=" * 60)
+        print()
+
+        # ── [DETECTION] What the code is configured to look for ──
+        print("  [DETECTION]")
+        print(f"    Configured executable:  {GAME_EXE}")
+        print(f"    Configured executable exists: {GAME_EXE.exists()}")
+        print(f"    Configured process name filter: 'Koikatu.exe' (wmic Name=)")
+        print(f"    Configured window title filter: contains 'Koikatsu'")
+        print()
+
+        # ── [DISCOVERY] What wmic sees ──
+        print("  [DISCOVERY] All running processes (wmic)")
+        print(f"  {'PID':<8} {'PROCESS':<28} {'PATH'}")
+        print(f"  {'-'*8} {'-'*28} {'-'*60}")
+        all_procs = _enum_all_processes()
+        for p in sorted(all_procs, key=lambda x: int(x.get("ProcessId", "0") or "0")):
+            pid = p.get("ProcessId", "?")
+            name = p.get("Name", "?")
+            path = p.get("ExecutablePath", "?")
+            # Only show processes whose name might be game-related
+            name_lower = (name or "").lower()
+            if any(kw in name_lower for kw in ["koikatsu", "koikatu", "unity", "bex", "bepinex",
+                                                 "renderer", "kkrender", "steam", "epic"]):
+                print(f"  {pid:<8} {name:<28} {path[:60]}")
+        # If nothing matched, show a few top processes to prove enumeration works
+        if not any(
+            any(kw in (p.get("Name", "").lower()) for kw in ["koikatsu", "koikatu", "unity"])
+            for p in all_procs
+        ):
+            print("  (no Koikatsu/Unity processes matched by keyword — showing top 5 by PID)")
+            for p in sorted(all_procs, key=lambda x: int(x.get("ProcessId", "0") or "0"),
+                            reverse=True)[:5]:
+                pid = p.get("ProcessId", "?")
+                name = p.get("Name", "?")
+                path = p.get("ExecutablePath", "?")
+                print(f"  {pid:<8} {name:<28} {path[:60]}")
+        print()
+
+        # ── [DISCOVERY] What EnumWindows sees ──
+        print("  [DISCOVERY] Visible top-level windows (EnumWindows)")
+        print(f"  {'HWND':<12} {'PID':<8} {'MIN'} {'CLASS':<22} {'TITLE'}")
+        print(f"  {'-'*12} {'-'*8} {'---'} {'-'*22} {'-'*50}")
+        windows = _enum_visible_windows()
+        for w in windows:
+            hwnd = w["hwnd"]
+            pid = w["pid"]
+            cls = w["class"][:20]
+            title = w["title"][:50]
+            minmark = "yes" if w["minimized"] else ""
+            # Show windows that might be Koikatsu/Unity-related
+            title_lower = (w["title"] or "").lower()
+            cls_lower = (w["class"] or "").lower()
+            if any(kw in title_lower or kw in cls_lower for kw in
+                   ["koikatsu", "koikatu", "unity", "kkbrid", "character maker",
+                    "charactermaker"]):
+                print(f"  0x{hwnd:<10X} {pid:<8} {minmark:<5} {cls:<22} '{title}'")
+        # If nothing matched, show the foreground window and a few others
+        fg_hwnd, fg_title = get_foreground_window_info() or (None, None)
+        no_match = True
+        for w in windows:
+            t = (w["title"] or "").lower()
+            c = (w["class"] or "").lower()
+            if ("koikatsu" in t or "koikatu" in t or "unity" in t or
+                "koikatsu" in c or "koikatu" in c or "unity" in c or
+                "character" in t):
+                no_match = False
+                break
+        if no_match:
+            print("  (no Koikatsu/Unity windows matched — showing foreground + top 8)")
+            if fg_hwnd:
+                for w in windows:
+                    if w["hwnd"] == fg_hwnd:
+                        print(f"  >> 0x{w['hwnd']:<10X} {w['pid']:<8} "
+                              f"{'yes' if w['minimized'] else '':<5} "
+                              f"{w['class'][:20]:<22} '{w['title'][:50]}'  <-- FOREGROUND")
+                        break
+            shown = 0
+            for w in windows:
+                if w["hwnd"] == fg_hwnd:
+                    continue
+                if shown >= 8:
+                    break
+                pid = w["pid"]
+                cls = w["class"][:20]
+                title = w["title"][:50]
+                minmark = "yes" if w["minimized"] else ""
+                print(f"  0x{w['hwnd']:<10X} {pid:<8} {minmark:<5} {cls:<22} '{title}'")
+                shown += 1
+        print()
+
+        # ── [CROSS-REFERENCE] PID → window ──
+        print("  [CROSS-REFERENCE] Process PID → Window HWND")
+        pids_with_windows = set(w["pid"] for w in windows if w["pid"])
+        for p in all_procs:
+            pid = int(p.get("ProcessId", "0") or "0")
+            name = p.get("Name", "?")
+            path = p.get("ExecutablePath", "?")
+            name_lower = (name or "").lower()
+            if any(kw in name_lower for kw in ["koikatsu", "koikatu", "unity", "kkrender"]):
+                has_win = pid in pids_with_windows
+                win_info = ""
+                if has_win:
+                    for w in windows:
+                        if w["pid"] == pid:
+                            win_info = f"  → HWND=0x{w['hwnd']:X} title='{w['title'][:50]}' class='{w['class']}'"
+                            break
+                else:
+                    win_info = "  → no visible window found"
+                print(f"  PID {pid}: {name}")
+                print(f"    path: {path[:100]}")
+                print(f"{win_info}")
+        print()
+
+        # ── [DETECTION] Current filters applied ──
+        print("  [DETECTION] Current filter behavior")
+        print(f"    find_game_process() looks for: wmic Name='Koikatu.exe'")
+        print(f"    find_game_window() looks for: title contains 'Koikatsu'")
+        print(f"    GameSession launches: {GAME_EXE}")
+        print()
+        print(f"  Found {len(all_procs)} total processes, {len(windows)} visible windows.")
+        print(f"  To fix detection, tell me which process/window above is Koikatsu.")
+        print()
+        return 0
 
     # --debug-window: print diagnostics only, no clicking
     if args.debug_window:

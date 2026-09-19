@@ -34,44 +34,107 @@ PLUGIN_TIMEOUT = 60  # seconds
 
 
 # ── process detection ───────────────────────────────────────────────────────
+# Process name patterns that identify Koikatsu (covers BetterRepack RX18
+# which may name the executable Koikatu.exe rather than Koikatsu.exe).
+_GAME_PROC_NAMES = frozenset({"Koikatu.exe", "Koikatsu.exe"})
 
-def _run_wmic(query: str) -> str:
-    """Run a wmic command and return stdout.  Empty string on failure."""
+def _get_process_enum():
+    """Return a process-iterator helper: callable that yields (pid, name, exe_path).
+
+    Uses psutil if available (most reliable), otherwise falls back to
+    Windows Management Instrumentation via subprocess.
+    """
     try:
-        r = subprocess.run(
-            ["wmic", "process", "where", query, "get", "ProcessId,Commandline",
-             "/format:list"],
-            capture_output=True, text=True, timeout=15,
-        )
-        return r.stdout
-    except Exception:
-        return ""
+        import psutil  # lightweight, supports PID→name→path natively
+
+        def _psutil_enum():
+            for proc in psutil.process_iter(["pid", "name", "exe"]):
+                try:
+                    info = proc.info
+                    name = info["name"]
+                    if name:
+                        yield (info["pid"], name, info["exe"])
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+
+        return _psutil_enum
+    except ImportError:
+        pass
+
+    # Fallback: query WMI for Name, ProcessId, ExecutablePath.
+    # Spawned once and cached per-call via a generator that shells wmic.
+    import subprocess
+
+    def _wmic_enum():
+        # wmic output is line-oriented: each property on its own line,
+        # records separated by blank lines (Node line marks start).
+        try:
+            completed = subprocess.run(
+                [
+                    "wmic", "process", "where",
+                    "Name='%s' or Name='%s'" % ("Koikatu.exe", "Koikatsu.exe"),
+                    "get", "ProcessId,Name,ExecutablePath",
+                    "/format:list",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except OSError:
+            return  # wmic not available
+        if completed.returncode != 0:
+            return
+        current = {}
+        for raw in completed.stdout.splitlines():
+            line = raw.strip()
+            if line.startswith("Node") or not line:
+                if current:
+                    yield (
+                        int(current.get("ProcessId", "0") or "0"),
+                        current.get("Name", ""),
+                        current.get("ExecutablePath", ""),
+                    )
+                    current = {}
+                continue
+            if "=" in line:
+                key, _, val = line.partition("=")
+                current[key.strip()] = val
+        if current:
+            yield (
+                int(current.get("ProcessId", "0") or "0"),
+                current.get("Name", ""),
+                current.get("ExecutablePath", ""),
+            )
+
+    return _wmic_enum
 
 
 def is_game_running() -> bool:
-    """True if any Koikatu.exe process exists."""
-    out = _run_wmic("Name='Koikatu.exe'")
-    return "ProcessId=" in out
+    """True if any Koikatu.exe / Koikatsu.exe process exists."""
+    enum_fn = _get_process_enum()
+    for _pid, name, _path in enum_fn():
+        if name and name.lower() in {n.lower() for n in _GAME_PROC_NAMES}:
+            return True
+    return False
 
 
 def get_game_pids() -> list[int]:
-    """Return PIDs of all running Koikatu.exe processes."""
-    pids = []
-    out = _run_wmic("Name='Koikatu.exe'")
-    for line in out.splitlines():
-        line = line.strip()
-        if line.startswith("ProcessId="):
-            try:
-                pids.append(int(line.split("=", 1)[1]))
-            except ValueError:
-                pass
+    """Return PIDs of all running Koikatu.exe / Koikatsu.exe processes."""
+    pids: list[int] = []
+    enum_fn = _get_process_enum()
+    for pid, name, _path in enum_fn():
+        if name and name.lower() in {n.lower() for n in _GAME_PROC_NAMES}:
+            pids.append(pid)
     return pids
 
 
 def get_game_pid() -> Optional[int]:
-    """Return the first Koikatu.exe PID, or None."""
-    pids = get_game_pids()
-    return pids[0] if pids else None
+    """Return the first Koikatu.exe / Koikatsu.exe PID, or None."""
+    enum_fn = _get_process_enum()
+    for pid, name, _path in enum_fn():
+        if name and name.lower() in {n.lower() for n in _GAME_PROC_NAMES}:
+            return pid
+    return None
 
 
 # ── shutdown ────────────────────────────────────────────────────────────────
@@ -212,16 +275,31 @@ def find_game_window_in_game_manager() -> Optional[int]:
     """Find Koikatsu window handle (game_manager version).
 
     Separated from ui_automation to avoid circular imports.
+
+    Matches by title (Koikatsu or Koikatu) or window class (UnityWndClass).
+    Includes minimized windows — the BetterRepack RX18 Unity window may be
+    minimized and IsWindowVisible returns False for it.
     """
     if not _HAS_WIN32GUI:
         return None
-    def enum_callback(hwnd, _):
-        if win32gui.IsWindowVisible(hwnd):
-            title = win32gui.GetWindowText(hwnd)
-            if "Koikatsu" in title:
-                result.append(hwnd)
-    result = []
+
+    result: List[int] = []
+
+    def enum_callback(hwnd: int, _: Any) -> None:
+        if not win32gui.IsWindow(hwnd):
+            return
+        title = win32gui.GetWindowText(hwnd)
+        cls = win32gui.GetClassName(hwnd)
+        title_match = ("Koikatsu" in title) or ("Koikatu" in title)
+        class_match = ("UnityWndClass" in cls) or ("UnityWndClass" == cls)
+        if title_match or class_match:
+            result.append(hwnd)
+
     win32gui.EnumWindows(enum_callback, None)
+    # Prefer a visible one if multiple exist
+    for hwnd in result:
+        if win32gui.IsWindowVisible(hwnd):
+            return hwnd
     return result[0] if result else None
 
 
