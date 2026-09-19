@@ -31,6 +31,8 @@ from .scorer import (
     VisionScoreOutput,
     VisionScorer,
     MockVisionScorer,
+    RealVisionScorer,
+    make_real_scorer,
 )
 from .evaluator import VisionModelEvaluator
 
