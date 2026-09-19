@@ -577,11 +577,22 @@ class CandidateScore:
     """The result of scoring a Candidate against a reference.
 
     score: the similarity score (0.0–1.0, higher = better match)
-    method: which scoring method produced this (e.g. "weighted", "jaccard", "wd_tag")
+    method: which scoring method produced this (e.g. "weighted", "jaccard", "wd_tag", "vision_mock")
     render_tags: WD tags from the render (if tagged)
     n_tags: number of tags in render_tags
     candidate: reference back to the scored Candidate
     elapsed_s: wall-clock time to produce this score (render + tag + compute), if available
+
+    Dimension scores (Phase 2C+):
+    dimensions: optional per-dimension breakdown.  Keys are dimension names
+        (e.g. "character_similarity", "style_similarity").  Values are floats
+        in 0.0-1.0.  When present, ``score`` should equal the combined value
+        (e.g. weighted average) so that to_dict() backward-compat is preserved.
+    confidence: optional overall confidence in the score (0.0-1.0).  For
+        tag-based scoring this is typically high; for vision-based scoring it
+        reflects the vision model's certainty.
+    details: optional free-form dict with method-specific extra info (e.g.
+        per-tag breakdown, vision model logits, dimension explanations).
     """
 
     score: float
@@ -590,6 +601,9 @@ class CandidateScore:
     n_tags: int = 0
     candidate: Optional[Candidate] = None
     elapsed_s: Optional[float] = None
+    dimensions: Optional[Dict[str, float]] = None
+    confidence: Optional[float] = None
+    details: Optional[Dict[str, Any]] = None
 
     @property
     def tags(self) -> Optional[Dict[str, float]]:
@@ -615,6 +629,14 @@ class CandidateScore:
         if self.render_tags:
             d["tags"] = self.render_tags
             d["n_tags"] = self.n_tags
+        if self.dimensions:
+            d["dimensions"] = {k: round(float(v), 4) for k, v in self.dimensions.items()}
+        if self.confidence is not None:
+            d["confidence"] = round(float(self.confidence), 4)
+        if self.details:
+            d["details"] = self.details
+        if self.method:
+            d["method"] = self.method
         return d
 
 
@@ -706,6 +728,7 @@ class WDTagEvaluator(CandidateEvaluator):
             render_tags=dict(tags),
             n_tags=len(tags),
             candidate=candidate,
+            confidence=1.0,
         )
 
 
@@ -784,6 +807,13 @@ class CandidateRecorder:
                                               for k, v in score.render_tags.items()}
             if score.elapsed_s is not None:
                 score_data["elapsed_s"] = round(float(score.elapsed_s), 3)
+            if score.dimensions:
+                score_data["dimensions"] = {k: round(float(v), 4)
+                                            for k, v in score.dimensions.items()}
+            if score.confidence is not None:
+                score_data["confidence"] = round(float(score.confidence), 4)
+            if score.details:
+                score_data["details"] = score.details
             score_path.write_text(json.dumps(score_data, indent=2, ensure_ascii=False))
 
             return True
@@ -953,6 +983,7 @@ def phase_b(
     similarity: str = "weighted",
     render_timeout: float = 180.0,
     trust: bool = True,
+    evaluator: Optional[CandidateEvaluator] = None,
 ) -> Optional[Dict]:
     """Render each candidate at each preset, re-tag, score, pick best.
 
@@ -976,8 +1007,9 @@ def phase_b(
             source=c.get("source", "shortlist" if c.get("score") else "unknown"),
         ))
 
-    # --- Scoring evaluator (WD tag-based, same behavior as before) ---
-    evaluator = WDTagEvaluator(similarity=similarity, trust=trust)
+    # --- Scoring evaluator (WD tag-based by default; swap in vision model) ---
+    if evaluator is None:
+        evaluator = WDTagEvaluator(similarity=similarity, trust=trust)
 
     # --- Tag cache (unchanged) ---
     cache: Dict[str, Dict[str, float]] = {}
@@ -1319,13 +1351,15 @@ def phase_c(
     report_path: Optional[Path] = None,
     recorder: Optional["CandidateRecorder"] = None,
     run_id: Optional[str] = None,
+    evaluator: Optional[CandidateEvaluator] = None,
 ) -> Optional[Dict]:
     """Continuous parameter optimization for a single (card, preset).
 
     Loads the card, picks a parameter group, perturbs it in `steps`
     increments around the current value, re-renders + re-tags at each
-    point, and picks the best.  Scores through WDTagEvaluator (the
-    CandidateEvaluator interface) so future evaluators can be swapped in.
+    point, and picks the best.  Scores through the CandidateEvaluator
+    interface (default: WDTagEvaluator).  A VisionModelEvaluator can be
+    passed in to score by visual similarity instead of tag overlap.
 
     If kkloader can't load/modify the card, returns None and logs a
     graceful degradation message.
@@ -1345,7 +1379,8 @@ def phase_c(
         render_path=str(render_dir / f"{Path(card_path).stem}_{preset}.png"),
         source="phase_c",
     )
-    evaluator = WDTagEvaluator(similarity=similarity, trust=trust)
+    if evaluator is None:
+        evaluator = WDTagEvaluator(similarity=similarity, trust=trust)
 
     # Try to load the card
     try:
@@ -1470,7 +1505,8 @@ def phase_c(
                                    similarity=similarity, trust=trust)
         score.elapsed_s = time.time() - t0
 
-        print(f"      [phase_c] score={score.score:.4f}  tags={len(tags)}")
+        print(f"      [phase_c] score={score.score:.4f}  tags={len(tags)}"
+              f"{'' if not score.dimensions else ' dims='+str(score.dimensions)}")
 
         # --- Record candidate (best-effort) ---
         if recorder is not None and run_id is not None:
@@ -1723,6 +1759,12 @@ def parse_args() -> argparse.Namespace:
                         default=False,
                         help="Run reconciliation pass after Phase C: lock "
                              "discrete trait calls and re-check consistency")
+    parser.add_argument("--vision-eval", action="store_true",
+                        default=False,
+                        help="Use VisionModelEvaluator (mock vision scoring) "
+                             "instead of WDTagEvaluator for Phase B/C scoring. "
+                             "Produces structured dimension scores but does NOT "
+                             "use a real vision model.")
     return parser.parse_args()
 
 
@@ -1746,8 +1788,20 @@ def main() -> int:
     tagger = WDTagger(args.wd_model, args.wd_tags)
     print(f"[optimizer] WD tagger ready ({Path(args.wd_model).name})")
 
-    # --- Candidate evaluator (WD-tag based; swap in vision model later) ---
-    evaluator = WDTagEvaluator(similarity=args.similarity, trust=args.trust)
+    # --- Candidate evaluator (WD-tag based; swap in vision model via --vision-eval) ---
+    evaluator: CandidateEvaluator = WDTagEvaluator(similarity=args.similarity, trust=args.trust)
+    if args.vision_eval:
+        try:
+            from vision.evaluator import VisionModelEvaluator
+            evaluator = VisionModelEvaluator.with_mock(
+                character_weight=0.7,
+                style_weight=0.3,
+                mock_factor=0.5,
+            )
+            print(f"[optimizer] Using VisionModelEvaluator (mock) for scoring")
+        except ImportError as e:
+            print(f"[optimizer] WARNING: vision.evaluator import failed: {e}")
+            print(f"[optimizer] Falling back to WDTagEvaluator")
 
     # --- Candidate recorder (best-effort: records Phase C iterations for future training) ---
     recorder: Optional[CandidateRecorder] = None
@@ -1868,6 +1922,7 @@ def main() -> int:
             similarity=args.similarity,
             render_timeout=args.render_timeout,
             trust=args.trust,
+            evaluator=evaluator,
         )
         result["best"] = best
 
@@ -1891,6 +1946,7 @@ def main() -> int:
                 trust=args.trust,
                 recorder=recorder,
                 run_id=run_id,
+                evaluator=evaluator,
             )
             result["phase_c"] = phase_c_result
             if phase_c_result:

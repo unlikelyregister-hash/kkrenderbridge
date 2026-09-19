@@ -26,6 +26,13 @@ from .models import (
 )
 from .analyzer import ReferenceAnalyzer, VisionProvider
 from .local_provider import LocalCharacterProvider
+from .scorer import (
+    VisionScoreInput,
+    VisionScoreOutput,
+    VisionScorer,
+    MockVisionScorer,
+)
+from .evaluator import VisionModelEvaluator
 
 __all__ = [
     "ReferenceAnalyzer",
@@ -42,4 +49,9 @@ __all__ = [
     "FacialRendering",
     "HairRendering",
     "MaterialRendering",
+    "VisionScoreInput",
+    "VisionScoreOutput",
+    "VisionScorer",
+    "MockVisionScorer",
+    "VisionModelEvaluator",
 ]
