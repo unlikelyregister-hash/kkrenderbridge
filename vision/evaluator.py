@@ -125,6 +125,10 @@ class VisionModelEvaluator(CandidateEvaluator):
                 - style_analysis: dict from a StyleAnalysis.to_dict()
                 - character_spec: card_builder CharacterSpec dict (optional)
                 - target_character_name: optional name for the target character
+                - character_ref_path: path to character reference image (optional;
+                  when provided, the scorer uses it for comparison if it supports
+                  image-based character scoring)
+                - style_ref_path: path to style reference image (optional)
                 - similarity, trust: ignored (accepted for forward compat)
 
         Returns:
@@ -137,6 +141,8 @@ class VisionModelEvaluator(CandidateEvaluator):
         style_analysis = kwargs.get("style_analysis")
         char_spec = kwargs.get("character_spec")
         target_name = kwargs.get("target_character_name")
+        char_ref_path = kwargs.get("character_ref_path")
+        style_ref_path = kwargs.get("style_ref_path")
 
         render_path = candidate.render_path
 
@@ -166,6 +172,14 @@ class VisionModelEvaluator(CandidateEvaluator):
                 "— scorer may still return a score (mock, API, etc.)",
                 render_path,
             )
+
+        # If the scorer has cached reference embeddings (via set_character_reference
+        # / set_style_reference), tell the scorer to use them by passing a non-empty
+        # analysis dict so has_character_target / has_style_target return True.
+        if not char_analysis and char_ref_path:
+            char_analysis = {"provenance": [str(char_ref_path)]}
+        if not style_analysis and style_ref_path:
+            style_analysis = {"provenance": [str(style_ref_path)]}
 
         # Build the score input
         score_input = VisionScoreInput(

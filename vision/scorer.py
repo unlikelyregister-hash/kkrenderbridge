@@ -617,51 +617,49 @@ class RealVisionScorer(VisionScorer):
           - Paths in character_analysis["provenance"] (when mode="images")
           - A precomputed embedding stored on self._character_ref_emb
         """
-        if not input.has_character_target:
-            return 0.0
-
         mode = getattr(self, "character_target_mode", "images")
 
-        if mode == "images":
-            # Character refs come as image paths in the analysis provenance
-            char_paths = input.character_analysis.get("provenance", [])
-            if not char_paths:
-                # Fallback: try character_spec path if available
-                char_paths = []
-            if not char_paths:
-                return 0.0
-
-            # Encode all character reference images
-            ref_embs: list[np.ndarray] = []
-            for p in char_paths:
-                try:
-                    path = Path(p)
-                    if not path.exists():
-                        continue
-                    arr = self._load_image_as_array(path)
-                    emb = self._encode_image(arr)
-                    ref_embs.append(emb)
-                except Exception:
-                    continue
-
-            if not ref_embs:
-                return 0.0
-
-            # Average the reference embeddings
-            ref_avg = np.mean(np.stack(ref_embs), axis=0)
-            ref_avg = ref_avg / (np.linalg.norm(ref_avg) + 1e-8)
-
-            # Cosine similarity
-            return self._cosine_similarity(render_emb, ref_avg)
-
-        elif mode == "analysis":
-            # Use a precomputed embedding stored on the scorer
+        if mode == "analysis":
+            # Use a precomputed embedding stored on the scorer.
+            # In analysis mode we don't need character_analysis to be non-empty.
             ref_emb = getattr(self, "_character_ref_emb", None)
             if ref_emb is None:
                 return 0.0
             return self._cosine_similarity(render_emb, ref_emb)
 
-        return 0.0
+        if not input.has_character_target:
+            return 0.0
+
+        # Character refs come as image paths in the analysis provenance
+        char_paths = input.character_analysis.get("provenance", [])
+        if not char_paths:
+            # Fallback: try character_spec path if available
+            char_paths = []
+        if not char_paths:
+            return 0.0
+
+        # Encode all character reference images
+        ref_embs: list[np.ndarray] = []
+        for p in char_paths:
+            try:
+                path = Path(p)
+                if not path.exists():
+                    continue
+                arr = self._load_image_as_array(path)
+                emb = self._encode_image(arr)
+                ref_embs.append(emb)
+            except Exception:
+                continue
+
+        if not ref_embs:
+            return 0.0
+
+        # Average the reference embeddings
+        ref_avg = np.mean(np.stack(ref_embs), axis=0)
+        ref_avg = ref_avg / (np.linalg.norm(ref_avg) + 1e-8)
+
+        # Cosine similarity
+        return self._cosine_similarity(render_emb, ref_avg)
 
     def _score_style(
         self, input: VisionScoreInput, render_emb: np.ndarray
