@@ -760,7 +760,15 @@ class RealVisionScorer(VisionScorer):
             "is_mock": False,
         }
 
-        # Add session-derived metadata when backend is initialized
+        # Add session-derived metadata when backend is initialized.
+        # Eagerly load session if model exists but session hasn't been created yet,
+        # so model_info() reports input/output shapes even without a prior score() call.
+        if self.model_path and self.model_path.exists() and getattr(self, "_session", None) is None:
+            try:
+                self._ensure_backend()
+            except RuntimeError:
+                pass  # Model exists on disk but couldn't be loaded — report what we have
+
         if getattr(self, "_session", None) is not None:
             try:
                 inputs = self._input_details
