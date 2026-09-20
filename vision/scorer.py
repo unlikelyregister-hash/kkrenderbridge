@@ -731,6 +731,8 @@ class RealVisionScorer(VisionScorer):
         """Return a dict describing the configured model backend.
 
         Used by the benchmark harness to record what was actually run.
+        Includes input/output shapes and preprocessing info when the backend
+        session is available.
         """
         try:
             import onnxruntime as ort
@@ -738,7 +740,7 @@ class RealVisionScorer(VisionScorer):
         except Exception:
             available_providers = []
 
-        return {
+        info: Dict[str, Any] = {
             "scorer_class": self.__class__.__name__,
             "model_path": str(self.model_path) if self.model_path else None,
             "model_exists": bool(self.model_path and self.model_path.exists()),
@@ -757,6 +759,30 @@ class RealVisionScorer(VisionScorer):
             "is_real": True,
             "is_mock": False,
         }
+
+        # Add session-derived metadata when backend is initialized
+        if getattr(self, "_session", None) is not None:
+            try:
+                inputs = self._input_details
+                outputs = self._output_details
+                if inputs:
+                    info["input_name"] = inputs[0].name
+                    info["input_shape"] = list(inputs[0].shape)
+                    info["input_type"] = str(inputs[0].type)
+                if outputs:
+                    info["output_name"] = outputs[0].name
+                    info["output_shape"] = list(outputs[0].shape)
+                    info["output_type"] = str(outputs[0].type)
+            except Exception:
+                pass
+
+        # Preprocessing pipeline description (CLIP ViT-B/32 standard)
+        if self.model_family == "clip":
+            info["preprocessing"] = "clip_vit_b32_standard"
+        else:
+            info["preprocessing"] = getattr(self, "_preprocessing_desc", "unknown")
+
+        return info
 
 
 # Cosine similarity helper (used by RealVisionScorer._score_* methods)

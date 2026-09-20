@@ -1,43 +1,32 @@
 #!/usr/bin/env python3
-"""Phase 3B — Real Vision Scorer benchmark harness.
+"""Phase 3B — Real Vision Scorer benchmark harness (corrected methodology).
 
-Uses the Phase 3A controlled-perturbation framework to generate test candidates,
-then scores them through both MockVisionScorer (deterministic baseline) and
-RealVisionScorer (real, if a model is available).
+DIAGNOSTIC DESIGN — reports what the scorer actually does, including null results.
 
-The benchmark answers two questions:
-  1. Does the framework produce sensible, structured scores end-to-end?
-  2. When a real vision model IS available, does it respond meaningfully
-     to controlled visual changes, or does it produce noise?
+The previous version had a self-reference bug: when no external reference images
+were provided, it scored each candidate against its own .kkpe image, producing
+trivial ~1.0 scores.  This corrected version:
 
-MockVisionScorer is the DEFAULT scorer.  It verifies the framework mechanics.
-RealVisionScorer is attempted but NEVER silently falls back to mock behavior
-when no model is available — failures are recorded explicitly.
+  1. NEVER self-references.  Independent character/style reference images are
+     always required (default: MartaLorente.png + IA2_flat style ref).
+  2. Reports THREE separate measurements per candidate:
+       image_diff     — did the perturbation actually change the render pixels?
+       clip_similarity — did CLIP notice?
+       clip_delta      — was the change large enough to be useful?
+  3. Includes negative controls (unrelated image + different character).
+  4. Tests character similarity and style similarity independently.
+  5. Does NOT fail when perturbations produce small/zero CLIP response — that
+     is a valid finding, not a test failure.
+
+Consumes the EXISTING Phase 3A candidate generator — does not introduce a new
+card modification mechanism.
 
 Usage:
     python benchmarks/phase3b_vision_benchmark.py [OPTIONS]
 
-Options mirror the Phase 3A perturbation test configuration:
-    --base-card       Path to a Koikatsu base card (.kkpe/.png)
-    --output-dir      Directory for generated candidates and results
-    --deltas          Space-separated delta values to test (default: -0.1 0.0 0.1)
-    --param-index     Which descriptor index to perturb per group (default: 0)
-    --groups          Space-separated group names to test (default: all groups)
-    --use-real        Attempt RealVisionScorer in addition to Mock (default: off)
-    --real-model      Path to an ONNX vision model for RealVisionScorer
-    --character-refs  Space-separated character reference image paths
-    --style-refs      Space-separated style reference image paths
-    --seed            RNG seed for deterministic generation (default: 42)
-    --character-weight  Weight for character similarity (default: 0.7)
-    --style-weight      Weight for style similarity (default: 0.3)
-
-Output:
-    Writes a JSON results file to OUTPUT_DIR/phase3b_results.json containing:
-      - metadata (model/backend, versions, config)
-      - mock_scorer_results (per-candidate structured scores)
-      - real_scorer_results (if attempted; empty when no model available)
-      - comparison (mock vs real where both exist)
-      - benchmark_summary (does the scorer respond to controlled changes?)
+Default references when --character-refs / --style-refs are not given:
+    character: MartaLorente.png
+    style:     styles/IA2_flat/Koikatu_F_20260221070653087_Elano Alex.png
 """
 
 from __future__ import annotations
@@ -50,22 +39,17 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # ---------------------------------------------------------------------------
-# Setup: ensure workspace modules are importable
+# Workspace setup
 # ---------------------------------------------------------------------------
 WORKSPACE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(WORKSPACE))
 
 from optimization.candidate_generator import CandidateGenerator, GeneratedCandidate
 from optimization.parameter_groups import ALL_PARAMETER_GROUPS, GROUP_BY_NAME
-from optimization.perturbation_test import (
-    PerturbationResult,
-    PerturbationTest,
-    GROUP_PRIMARY_DIMENSION,
-)
-from optimizer import Candidate, CandidateEvaluator, CandidateScore, CandidateRecorder
+from optimizer import Candidate, CandidateEvaluator, CandidateScore
 
 from vision.evaluator import VisionModelEvaluator
 from vision.scorer import (
@@ -83,14 +67,25 @@ logging.basicConfig(
 )
 logger = logging.getLogger("phase3b")
 
+# ---------------------------------------------------------------------------
+# Default reference paths
+# ---------------------------------------------------------------------------
+DEFAULT_CHARACTER_REF = WORKSPACE / "MartaLorente.png"
+DEFAULT_STYLE_REF = WORKSPACE / "styles/IA2_flat/Koikatu_F_20260221070653087_Elano Alex.png"
+DEFAULT_NEGATIVE_UNRELATED = WORKSPACE / "blocks/face_image.png"
+DEFAULT_NEGATIVE_DIFFERENT = WORKSPACE / "renders/tamao_front_v2.png"
 
-# -- Benchmark result record -------------------------------------------------
+# Groups tested in each benchmark
+CHARACTER_GROUPS = ["hair_color", "eye_color", "face_shape"]
+STYLE_GROUPS = ["body_shape"]
 
+
+# ---------------------------------------------------------------------------
+# Benchmark record
+# ---------------------------------------------------------------------------
 
 @dataclass
 class BenchmarkRecord:
-    """One scored candidate through one scorer, with full provenance."""
-
     candidate: GeneratedCandidate
     scorer_name: str
     is_real: bool
@@ -105,9 +100,13 @@ class BenchmarkRecord:
     latency_s: Optional[float] = None
     error: Optional[str] = None
     model_info: Optional[Dict[str, Any]] = None
+    # Image-difference metadata (computed by benchmark, not scorer)
+    image_diff_mad: Optional[float] = None
+    image_diff_pct: Optional[float] = None
+    is_baseline: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        d: Dict[str, Any] = {
+        return {
             "candidate": self.candidate.to_dict(),
             "scorer_name": self.scorer_name,
             "is_real": self.is_real,
@@ -116,23 +115,19 @@ class BenchmarkRecord:
             "method": self.method,
             "character_similarity": (
                 round(float(self.character_similarity), 4)
-                if self.character_similarity is not None
-                else None
+                if self.character_similarity is not None else None
             ),
             "style_similarity": (
                 round(float(self.style_similarity), 4)
-                if self.style_similarity is not None
-                else None
+                if self.style_similarity is not None else None
             ),
             "confidence": (
                 round(float(self.confidence), 4)
-                if self.confidence is not None
-                else None
+                if self.confidence is not None else None
             ),
             "dimensions": (
                 {k: round(float(v), 4) for k, v in self.dimensions.items()}
-                if self.dimensions
-                else None
+                if self.dimensions else None
             ),
             "details": self.details,
             "latency_s": (
@@ -140,18 +135,51 @@ class BenchmarkRecord:
             ),
             "error": self.error,
             "model_info": self.model_info,
+            "image_diff_mad": (
+                round(float(self.image_diff_mad), 4)
+                if self.image_diff_mad is not None else None
+            ),
+            "image_diff_pct": (
+                round(float(self.image_diff_pct), 4)
+                if self.image_diff_pct is not None else None
+            ),
+            "is_baseline": self.is_baseline,
         }
-        return d
 
 
-# -- Benchmark runner --------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Image-difference helper
+# ---------------------------------------------------------------------------
 
+def compute_image_diff(cand_path: Path, baseline_path: Path) -> Tuple[float, float]:
+    """Mean absolute pixel difference between two .kkpe card images.
+
+    Returns (mad, pct) where mad is on 0-255 scale and pct = mad/255*100.
+    """
+    from PIL import Image
+    import numpy as np
+    try:
+        a = np.array(Image.open(cand_path).convert("RGB")).astype(np.float32)
+        b = np.array(Image.open(baseline_path).convert("RGB")).astype(np.float32)
+        if a.shape != b.shape:
+            b = np.array(Image.fromarray(b.astype(np.uint8)).resize(
+                (a.shape[1], a.shape[0]), Image.LANCZOS)).astype(np.float32)
+        mad = float(np.mean(np.abs(a - b)))
+        return mad, mad / 255.0 * 100.0
+    except Exception as exc:
+        logger.warning("Image diff failed: %s", exc)
+        return 0.0, 0.0
+
+
+# ---------------------------------------------------------------------------
+# Benchmark runner
+# ---------------------------------------------------------------------------
 
 class VisionBenchmark:
-    """Run controlled perturbation candidates through mock and/or real scorers.
+    """Diagnostic benchmark: scores candidates against INDEPENDENT references.
 
-    Produces structured records that make it possible to determine whether
-    the real vision scorer responds meaningfully to controlled visual changes.
+    NEVER self-references.  Always uses externally-provided character/style
+    reference images.  Empty refs produce an error record, not a silent fallback.
     """
 
     def __init__(
@@ -162,76 +190,70 @@ class VisionBenchmark:
         real_scorer: Optional[VisionScorer] = None,
         output_dir: Path,
         run_id: Optional[str] = None,
+        # Independent references — NEVER derived from candidates
+        character_ref_paths: List[Path],
+        style_ref_paths: List[Path],
+        # Negative controls
+        negative_unrelated: Optional[Path] = None,
+        negative_different_char: Optional[Path] = None,
     ) -> None:
-        """Initialize the benchmark.
-
-        Args:
-            generator: the CandidateGenerator that produces cards.
-            mock_scorer: deterministic mock scorer (defaults to fresh
-                MockVisionScorer with 0.7/0.3 weights).
-            real_scorer: optional RealVisionScorer.  When None, the real
-                scorer path is skipped entirely (not attempted).
-            output_dir: where to write generated candidates and results.
-            run_id: optional run identifier.
-        """
         self.generator = generator
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id or f"phase3b_{int(time.time())}"
 
         self.mock_scorer = mock_scorer or MockVisionScorer(
-            character_weight=0.7,
-            style_weight=0.3,
-            mock_factor=0.5,
-            name="mock",
+            character_weight=0.7, style_weight=0.3, mock_factor=0.5, name="mock"
         )
         self.real_scorer = real_scorer
         self.real_scorer_available = real_scorer is not None
 
-        # Reference image paths for scoring (set from CLI args)
-        self._character_ref_paths: List[Path] = []
-        self._style_ref_paths: List[Path] = []
+        # ── Independent references (MUST be provided, never self) ──────────
+        if not character_ref_paths:
+            raise ValueError("character_ref_paths must be non-empty")
+        if not style_ref_paths:
+            raise ValueError("style_ref_paths must be non-empty")
+        self._char_refs = character_ref_paths
+        self._style_refs = style_ref_paths
+
+        self._neg_unrelated = negative_unrelated
+        self._neg_different = negative_different_char
 
         self.records: List[BenchmarkRecord] = []
         self.baseline: Optional[GeneratedCandidate] = None
-        self.mock_evaluator: Optional[VisionModelEvaluator] = None
-        self.real_evaluator: Optional[VisionModelEvaluator] = None
+        self.baseline_path: Optional[Path] = None
+        self.mock_eval: Optional[VisionModelEvaluator] = None
+        self.real_eval: Optional[VisionModelEvaluator] = None
 
-        # Pre-build evaluators so we can reuse them
-        self._build_evaluators()
+        self._build_evals()
 
-    # -- Evaluator construction ------------------------------------------------
-
-    def _build_evaluators(self) -> None:
-        """Build VisionModelEvaluator instances for mock and real scorers."""
-        self.mock_evaluator = VisionModelEvaluator.with_mock(
+    def _build_evals(self) -> None:
+        self.mock_eval = VisionModelEvaluator.with_mock(
             character_weight=self.mock_scorer.character_weight,
             style_weight=self.mock_scorer.style_weight,
             mock_factor=self.mock_scorer.mock_factor,
         )
-
         if self.real_scorer is not None:
-            self.real_evaluator = VisionModelEvaluator.with_real_scorer_fallback(
+            self.real_eval = VisionModelEvaluator.with_real_scorer_fallback(
                 self.real_scorer,
                 character_weight=self.real_scorer.character_weight,
                 style_weight=self.real_scorer.style_weight,
             )
         else:
-            self.real_evaluator = None
+            self.real_eval = None
 
-    # -- Scoring through a scorer ---------------------------------------------
+    # ── Score one candidate through a scorer ──────────────────────────────
 
-    def _score_via_scorer(
+    def _score(
         self,
         candidate: GeneratedCandidate,
         scorer: VisionScorer,
         evaluator: VisionModelEvaluator,
+        *,
+        is_baseline: bool = False,
+        image_diff_mad: Optional[float] = None,
+        image_diff_pct: Optional[float] = None,
     ) -> BenchmarkRecord:
-        """Score one candidate through a specific scorer, capturing everything.
-
-        Returns a BenchmarkRecord.  When scoring fails, the error is captured
-        in the record rather than raised.
-        """
         t0 = time.perf_counter()
         try:
             cand = Candidate(
@@ -240,35 +262,20 @@ class VisionBenchmark:
                 preset="front",
                 render_path=candidate.card_path,
                 wd_tags=None,
-                source="phase3b_benchmark",
+                source="phase3b",
             )
 
-            # Gather analysis info from the generator's spec (if any)
             kwargs: Dict[str, Any] = {}
             if self.generator.spec:
                 kwargs["character_spec"] = self.generator.spec.to_json()
 
-            # Build character/style analysis dicts for the scorer.
-            # The mock scorer uses confidence; the real scorer uses provenance paths.
-            #
-            # When no refs are configured, use the candidate's render_path as a
-            # self-reference for BOTH scorers.  This ensures the benchmark produces
-            # meaningful scores even without external reference images.
-            char_refs = self._character_ref_paths
-            style_refs = self._style_ref_paths
-
-            # Default: use candidate's own render as reference if no external refs
-            if not char_refs:
-                char_refs = [Path(candidate.card_path)]
-            if not style_refs:
-                style_refs = [Path(candidate.card_path)]
-
+            # ── Use independent references (NEVER self) ────────────────────
             kwargs["character_analysis"] = {
-                "provenance": [str(p) for p in char_refs],
+                "provenance": [str(p) for p in self._char_refs],
                 "confidence": 0.9,
             }
             kwargs["style_analysis"] = {
-                "provenance": [str(p) for p in style_refs],
+                "provenance": [str(p) for p in self._style_refs],
                 "confidence": 0.8,
             }
 
@@ -277,8 +284,7 @@ class VisionBenchmark:
             is_real = getattr(scorer, "is_real", False) if hasattr(scorer, "is_real") else False
             is_mock = getattr(scorer, "is_mock", False) if hasattr(scorer, "is_mock") else False
 
-            # Extract model info if available
-            model_info: Optional[Dict[str, Any]] = None
+            model_info = None
             if hasattr(scorer, "model_info"):
                 try:
                     model_info = scorer.model_info()
@@ -294,184 +300,425 @@ class VisionBenchmark:
                 method=score.method if score else "unknown",
                 character_similarity=(
                     score.dimensions.get("character_similarity")
-                    if score and score.dimensions
-                    else None
+                    if score and score.dimensions else None
                 ),
                 style_similarity=(
                     score.dimensions.get("style_similarity")
-                    if score and score.dimensions
-                    else None
+                    if score and score.dimensions else None
                 ),
                 confidence=score.confidence,
                 dimensions=dict(score.dimensions) if score and score.dimensions else None,
                 details=dict(score.details) if score and score.details else None,
                 latency_s=time.perf_counter() - t0,
                 model_info=model_info,
+                is_baseline=is_baseline,
+                image_diff_mad=image_diff_mad,
+                image_diff_pct=image_diff_pct,
             )
 
         except Exception as exc:
-            tb = traceback.format_exc()
             return BenchmarkRecord(
                 candidate=candidate,
                 scorer_name=getattr(scorer, "name", scorer.__class__.__name__),
-                is_real=False,
-                is_mock=False,
-                score=None,
-                method="error",
+                is_real=False, is_mock=False,
+                score=None, method="error",
                 error=f"{type(exc).__name__}: {exc}",
-                details={
-                    "traceback": tb,
-                    "note": "Scoring failed — see error field",
+                details={"traceback": traceback.format_exc()},
+                latency_s=time.perf_counter() - t0,
+                is_baseline=is_baseline,
+                image_diff_mad=image_diff_mad,
+                image_diff_pct=image_diff_pct,
+            )
+
+    # ── Score a negative control ──────────────────────────────────────────
+
+    def _score_negative_control(
+        self,
+        image_path: Path,
+        scorer: VisionScorer,
+        evaluator: VisionModelEvaluator,
+        label: str,
+    ) -> BenchmarkRecord:
+        """Score an independent reference image directly (no card, no perturbation)."""
+        t0 = time.perf_counter()
+        try:
+            # Build a synthetic Candidate that points at the reference image
+            cand = Candidate(
+                card_path=str(image_path),
+                card_name=image_path.stem,
+                preset="front",
+                render_path=str(image_path),
+                wd_tags=None,
+                source="phase3b_negative_control",
+            )
+
+            kwargs = {
+                "character_analysis": {
+                    "provenance": [str(p) for p in self._char_refs],
+                    "confidence": 0.9,
                 },
+                "style_analysis": {
+                    "provenance": [str(p) for p in self._style_refs],
+                    "confidence": 0.8,
+                },
+            }
+
+            score: CandidateScore = evaluator.evaluate(cand, {}, **kwargs)
+
+            is_real = getattr(scorer, "is_real", False) if hasattr(scorer, "is_real") else False
+            is_mock = getattr(scorer, "is_mock", False) if hasattr(scorer, "is_mock") else False
+
+            return BenchmarkRecord(
+                candidate=GeneratedCandidate(
+                    card_path=str(image_path),
+                    baseline=False,
+                    param_group="negative_control",
+                    param_vector=[],
+                    delta_from_baseline=[],
+                    description=f"negative_control: {label}",
+                ),
+                scorer_name=getattr(scorer, "name", scorer.__class__.__name__),
+                is_real=is_real,
+                is_mock=is_mock,
+                score=score.score if score else 0.0,
+                method=score.method if score else "unknown",
+                character_similarity=(
+                    score.dimensions.get("character_similarity")
+                    if score and score.dimensions else None
+                ),
+                style_similarity=(
+                    score.dimensions.get("style_similarity")
+                    if score and score.dimensions else None
+                ),
+                confidence=score.confidence,
+                dimensions=dict(score.dimensions) if score and score.dimensions else None,
+                details={"negative_control": label},
+                latency_s=time.perf_counter() - t0,
+                is_baseline=False,
+                image_diff_mad=None,
+                image_diff_pct=None,
+            )
+
+        except Exception as exc:
+            return BenchmarkRecord(
+                candidate=GeneratedCandidate(
+                    card_path=str(image_path),
+                    baseline=False,
+                    param_group="negative_control",
+                    param_vector=[],
+                    delta_from_baseline=[],
+                    description=f"negative_control: {label}",
+                ),
+                scorer_name=getattr(scorer, "name", scorer.__class__.__name__),
+                is_real=False, is_mock=False,
+                score=None, method="error",
+                error=f"{type(exc).__name__}: {exc}",
+                details={"negative_control": label},
                 latency_s=time.perf_counter() - t0,
             )
 
-    # -- Run benchmark --------------------------------------------------------
+    # ── Character benchmark ──────────────────────────────────────────────
 
-    def run(
+    def run_character_benchmark(
         self,
         *,
-        groups: Optional[List[str]] = None,
-        deltas: List[float] = [-0.1, 0.0, 0.1],
+        groups: List[str] = CHARACTER_GROUPS,
+        deltas: List[float] = [-0.15, 0.0, 0.15],
         param_index: int = 0,
     ) -> Dict[str, Any]:
-        """Run the full benchmark.
-
-        Args:
-            groups: which parameter groups to test.  None = all groups.
-            deltas: delta values to test per group.
-            param_index: which descriptor index per group to perturb.
-
-        Returns:
-            A benchmark summary dict with all records and analysis.
-        """
+        """Score candidate renders against INDEPENDENT character references."""
         logger.info("=" * 60)
-        logger.info("Phase 3B Vision Benchmark — run_id=%s", self.run_id)
-        logger.info("Generator base_card=%s, spec=%s",
-                     self.generator.base_card_path,
-                     "yes" if self.generator.spec else "no")
-        logger.info("Mock scorer: %s", self.mock_scorer.__class__.__name__)
-        logger.info("Real scorer available: %s", self.real_scorer_available)
-        if self.real_scorer:
-            logger.info("Real scorer: %s",
-                         getattr(self.real_scorer, "model_family", "unknown"))
-        logger.info("Groups: %s", groups or [g.name for g in ALL_PARAMETER_GROUPS])
-        logger.info("Deltas: %s, param_index: %d", deltas, param_index)
+        logger.info("CHARACTER benchmark — run_id=%s", self.run_id)
+        logger.info("Character refs: %s", [str(p) for p in self._char_refs])
+        logger.info("Groups: %s  Deltas: %s  ParamIdx: %d",
+                     groups, deltas, param_index)
         logger.info("=" * 60)
 
-        # 1. Establish baseline
-        logger.info("Establishing baseline candidate...")
+        # Baseline
+        logger.info("Generating baseline...")
         self.baseline = self.generator.generate_baseline()
-        logger.info("Baseline: %s", self.baseline.card_path)
+        self.baseline_path = Path(self.baseline.card_path)
+        logger.info("Baseline: %s", self.baseline_path)
 
-        # 2. Score baseline through mock scorer
-        logger.info("Scoring baseline through MockVisionScorer...")
-        baseline_mock = self._score_via_scorer(
-            self.baseline, self.mock_scorer, self.mock_evaluator
-        )
-        self.records.append(baseline_mock)
-        logger.info("  Mock baseline score: %s", baseline_mock.score)
+        bl_mock = self._score(self.baseline, self.mock_scorer, self.mock_eval,
+                              is_baseline=True)
+        self.records.append(bl_mock)
+        logger.info("  Mock baseline: score=%.4f char=%.4f style=%.4f",
+                     bl_mock.score or 0,
+                     bl_mock.character_similarity or 0,
+                     bl_mock.style_similarity or 0)
 
-        # 3. Score baseline through real scorer (if available)
-        if self.real_evaluator is not None:
-            logger.info("Scoring baseline through RealVisionScorer...")
-            baseline_real = self._score_via_scorer(
-                self.baseline, self.real_scorer, self.real_evaluator
-            )
-            self.records.append(baseline_real)
-            if baseline_real.error:
-                logger.warning("  Real scorer baseline FAILED: %s",
-                               baseline_real.error)
+        bl_real = None
+        if self.real_eval is not None:
+            bl_real = self._score(self.baseline, self.real_scorer, self.real_eval,
+                                  is_baseline=True)
+            self.records.append(bl_real)
+            if bl_real.error:
+                logger.warning("  Real baseline FAILED: %s", bl_real.error)
             else:
-                logger.info("  Real baseline score: %s", baseline_real.score)
+                logger.info("  Real baseline: score=%.4f char=%.4f style=%.4f",
+                            bl_real.score or 0,
+                            bl_real.character_similarity or 0,
+                            bl_real.style_similarity or 0)
 
-        # 4. Test perturbations through each available scorer
-        test_groups = groups or [g.name for g in ALL_PARAMETER_GROUPS]
+        # Negative controls
+        if self._neg_unrelated and self._neg_unrelated.exists():
+            logger.info("Negative control — unrelated image...")
+            nc_u_m = self._score_negative_control(
+                self._neg_unrelated, self.mock_scorer, self.mock_eval,
+                label="unrelated_image")
+            nc_u_r = self._score_negative_control(
+                self._neg_unrelated, self.real_scorer, self.real_eval,
+                label="unrelated_image") if self.real_eval else None
+            self.records.append(nc_u_m)
+            if nc_u_r:
+                self.records.append(nc_u_r)
+            logger.info("  Mock: score=%.4f  Real: score=%.4f",
+                        nc_u_m.score or 0,
+                        nc_u_r.score if nc_u_r and nc_u_r.score is not None else 0)
 
-        for group_name in test_groups:
+        if self._neg_different and self._neg_different.exists():
+            logger.info("Negative control — different character...")
+            nc_d_m = self._score_negative_control(
+                self._neg_different, self.mock_scorer, self.mock_eval,
+                label="different_character")
+            nc_d_r = self._score_negative_control(
+                self._neg_different, self.real_scorer, self.real_eval,
+                label="different_character") if self.real_eval else None
+            self.records.append(nc_d_m)
+            if nc_d_r:
+                self.records.append(nc_d_r)
+            logger.info("  Mock: score=%.4f  Real: score=%.4f",
+                        nc_d_m.score or 0,
+                        nc_d_r.score if nc_d_r and nc_d_r.score is not None else 0)
+
+        # Perturbation grid
+        per_group: Dict[str, Dict[str, Any]] = {}
+        for group_name in groups:
             if group_name not in GROUP_BY_NAME:
                 logger.warning("Unknown group %s — skipping", group_name)
                 continue
-
             group = GROUP_BY_NAME[group_name]
-            expected_dim = GROUP_PRIMARY_DIMENSION.get(
-                group_name, "character_similarity"
-            )
             logger.info("-" * 40)
-            logger.info("Group: %s (dim=%d, expected: %s)",
-                         group_name, group.dim, expected_dim)
+            logger.info("Group: %s  descriptors=%s",
+                         group_name, [d.name for d in group.descriptors])
 
+            table: List[Dict[str, Any]] = []
             for delta in deltas:
-                logger.info("  Delta: %+.3f", delta)
+                label = "baseline" if delta == 0.0 else f"{delta:+.2f}"
+                logger.info("  Delta: %s", label)
 
-                # Generate perturbation candidate
                 pert = self.generator.generate_controlled_perturbation(
                     group_name=group_name,
                     param_index=param_index,
                     delta=delta,
                     baseline=self.baseline,
                 )
+                cand_path = Path(pert.card_path)
+                diff_mad, diff_pct = compute_image_diff(cand_path, self.baseline_path)
+                logger.info("    image_diff: MAD=%.4f (%.4f%%)",
+                             diff_mad, diff_pct)
 
-                # Score through mock
-                mock_rec = self._score_via_scorer(
-                    pert, self.mock_scorer, self.mock_evaluator
-                )
-                self.records.append(mock_rec)
-                logger.info("    Mock: score=%s char=%s style=%s",
-                             mock_rec.score,
-                             mock_rec.character_similarity,
-                             mock_rec.style_similarity)
+                m = self._score(pert, self.mock_scorer, self.mock_eval,
+                                is_baseline=(delta == 0.0),
+                                image_diff_mad=diff_mad,
+                                image_diff_pct=diff_pct)
+                self.records.append(m)
 
-                # Score through real (if available)
-                if self.real_evaluator is not None:
-                    real_rec = self._score_via_scorer(
-                        pert, self.real_scorer, self.real_evaluator
-                    )
-                    self.records.append(real_rec)
-                    if real_rec.error:
-                        logger.warning("    Real FAILED: %s", real_rec.error)
+                r = None
+                if self.real_eval is not None:
+                    r = self._score(pert, self.real_scorer, self.real_eval,
+                                     is_baseline=(delta == 0.0),
+                                     image_diff_mad=diff_mad,
+                                     image_diff_pct=diff_pct)
+                    self.records.append(r)
+                    if r.error:
+                        logger.warning("    Real FAILED: %s", r.error)
                     else:
-                        logger.info("    Real: score=%s char=%s style=%s",
-                                     real_rec.score,
-                                     real_rec.character_similarity,
-                                     real_rec.style_similarity)
+                        logger.info("    Mock: %.4f  Real: %.4f",
+                                    m.score or 0, r.score or 0)
 
-        # 5. Build summary
-        summary = self._build_summary()
+                table.append({
+                    "delta": delta,
+                    "label": label,
+                    "image_diff_mad": round(diff_mad, 4),
+                    "image_diff_pct": round(diff_pct, 4),
+                    "mock_score": round(m.score, 4) if m.score is not None else None,
+                    "mock_char": round(m.character_similarity, 4) if m.character_similarity is not None else None,
+                    "mock_style": round(m.style_similarity, 4) if m.style_similarity is not None else None,
+                    "real_score": round(r.score, 4) if r and r.score is not None else None,
+                    "real_char": round(r.character_similarity, 4) if r and r.character_similarity is not None else None,
+                    "real_style": round(r.style_similarity, 4) if r and r.style_similarity is not None else None,
+                })
+
+            # Per-group summary
+            mock_vals = [row["mock_score"] for row in table if row["mock_score"] is not None]
+            real_vals = [row["real_score"] for row in table if row["real_score"] is not None]
+            mock_delta = round(max(mock_vals) - min(mock_vals), 4) if len(mock_vals) >= 2 else None
+            real_delta = round(max(real_vals) - min(real_vals), 4) if len(real_vals) >= 2 else None
+
+            per_group[group_name] = {
+                "descriptors": [d.name for d in group.descriptors],
+                "param_index": param_index,
+                "table": table,
+                "mock": {
+                    "values": [round(v, 4) for v in mock_vals],
+                    "baseline": table[1]["mock_score"] if len(table) >= 2 else None,  # delta=0 row
+                    "delta": mock_delta,
+                    "responds": mock_delta is not None and mock_delta > 0.001,
+                },
+                "real": (
+                    {
+                        "values": [round(v, 4) for v in real_vals],
+                        "baseline": table[1]["real_score"] if len(table) >= 2 and table[1]["real_score"] is not None else None,
+                        "delta": real_delta,
+                        "responds": real_delta is not None and real_delta > 0.001,
+                    }
+                    if real_vals else None
+                ),
+            }
+
+        return {
+            "type": "character",
+            "character_refs": [str(p) for p in self._char_refs],
+            "style_refs": [str(p) for p in self._style_refs],
+            "groups": per_group,
+            "negative_controls": {
+                "unrelated_image": str(self._neg_unrelated) if self._neg_unrelated else None,
+                "different_character": str(self._neg_different) if self._neg_different else None,
+            },
+        }
+
+    # ── Style benchmark ──────────────────────────────────────────────────
+
+    def run_style_benchmark(
+        self,
+        *,
+        groups: List[str] = STYLE_GROUPS,
+        deltas: List[float] = [-0.15, 0.0, 0.15],
+        param_index: int = 0,
+    ) -> Dict[str, Any]:
+        """Score candidate renders against INDEPENDENT style references.
+
+        Tests whether body_shape / proportion perturbations produce CLIP
+        response when scored against style reference images.
+        """
         logger.info("=" * 60)
-        logger.info("Benchmark complete: %d records", len(self.records))
-        logger.info("Mock records: %d, Real records: %d, Errors: %d",
-                     sum(1 for r in self.records if r.is_mock),
-                     sum(1 for r in self.records if r.is_real),
-                     sum(1 for r in self.records if r.error))
+        logger.info("STYLE benchmark — run_id=%s", self.run_id)
+        logger.info("Style refs: %s", [str(p) for p in self._style_refs])
+        logger.info("Groups: %s  Deltas: %s  ParamIdx: %d",
+                     groups, deltas, param_index)
         logger.info("=" * 60)
 
-        return summary
+        if self.baseline is None:
+            logger.info("Generating baseline (style benchmark)...")
+            self.baseline = self.generator.generate_baseline()
+            self.baseline_path = Path(self.baseline.card_path)
 
-    # -- Summary --------------------------------------------------------------
+        per_group: Dict[str, Dict[str, Any]] = {}
+        for group_name in groups:
+            if group_name not in GROUP_BY_NAME:
+                logger.warning("Unknown group %s — skipping", group_name)
+                continue
+            group = GROUP_BY_NAME[group_name]
+            logger.info("-" * 40)
+            logger.info("Group: %s  descriptors=%s",
+                         group_name, [d.name for d in group.descriptors])
 
-    def _build_summary(self) -> Dict[str, Any]:
-        """Build a structured summary of the benchmark results."""
-        mock_records = [r for r in self.records if r.is_mock]
-        real_records = [r for r in self.records if r.is_real]
-        error_records = [r for r in self.records if r.error]
+            table: List[Dict[str, Any]] = []
+            for delta in deltas:
+                label = "baseline" if delta == 0.0 else f"{delta:+.2f}"
+                logger.info("  Delta: %s", label)
 
-        mock_scores: List[float] = []
-        real_scores: List[float] = []
+                pert = self.generator.generate_controlled_perturbation(
+                    group_name=group_name,
+                    param_index=param_index,
+                    delta=delta,
+                    baseline=self.baseline,
+                )
+                cand_path = Path(pert.card_path)
+                diff_mad, diff_pct = compute_image_diff(cand_path, self.baseline_path)
+                logger.info("    image_diff: MAD=%.4f (%.4f%%)",
+                             diff_mad, diff_pct)
 
-        for r in mock_records:
-            if r.score is not None:
-                mock_scores.append(r.score)
-        for r in real_records:
-            if r.score is not None:
-                real_scores.append(r.score)
+                m = self._score(pert, self.mock_scorer, self.mock_eval,
+                                is_baseline=(delta == 0.0),
+                                image_diff_mad=diff_mad,
+                                image_diff_pct=diff_pct)
+                self.records.append(m)
 
-        # Does the scorer respond to controlled changes?
-        mock_responds = len(mock_scores) > 1 and max(mock_scores) != min(mock_scores)
-        real_responds = (
-            len(real_scores) > 1 and max(real_scores) != min(real_scores)
-            if real_scores else None
-        )
+                r = None
+                if self.real_eval is not None:
+                    r = self._score(pert, self.real_scorer, self.real_eval,
+                                     is_baseline=(delta == 0.0),
+                                     image_diff_mad=diff_mad,
+                                     image_diff_pct=diff_pct)
+                    self.records.append(r)
+                    if r.error:
+                        logger.warning("    Real FAILED: %s", r.error)
+                    else:
+                        logger.info("    Mock: %.4f  Real: %.4f",
+                                    m.score or 0, r.score or 0)
+
+                table.append({
+                    "delta": delta,
+                    "label": label,
+                    "image_diff_mad": round(diff_mad, 4),
+                    "image_diff_pct": round(diff_pct, 4),
+                    "mock_score": round(m.score, 4) if m.score is not None else None,
+                    "mock_char": round(m.character_similarity, 4) if m.character_similarity is not None else None,
+                    "mock_style": round(m.style_similarity, 4) if m.style_similarity is not None else None,
+                    "real_score": round(r.score, 4) if r and r.score is not None else None,
+                    "real_char": round(r.character_similarity, 4) if r and r.character_similarity is not None else None,
+                    "real_style": round(r.style_similarity, 4) if r and r.style_similarity is not None else None,
+                })
+
+            mock_vals = [row["mock_score"] for row in table if row["mock_score"] is not None]
+            real_vals = [row["real_score"] for row in table if row["real_score"] is not None]
+            mock_delta = round(max(mock_vals) - min(mock_vals), 4) if len(mock_vals) >= 2 else None
+            real_delta = round(max(real_vals) - min(real_vals), 4) if len(real_vals) >= 2 else None
+
+            per_group[group_name] = {
+                "descriptors": [d.name for d in group.descriptors],
+                "param_index": param_index,
+                "table": table,
+                "mock": {
+                    "values": [round(v, 4) for v in mock_vals],
+                    "baseline": table[1]["mock_score"] if len(table) >= 2 else None,
+                    "delta": mock_delta,
+                    "responds": mock_delta is not None and mock_delta > 0.001,
+                },
+                "real": (
+                    {
+                        "values": [round(v, 4) for v in real_vals],
+                        "baseline": table[1]["real_score"] if len(table) >= 2 and table[1]["real_score"] is not None else None,
+                        "delta": real_delta,
+                        "responds": real_delta is not None and real_delta > 0.001,
+                    }
+                    if real_vals else None
+                ),
+            }
+
+        return {
+            "type": "style",
+            "style_refs": [str(p) for p in self._style_refs],
+            "character_refs": [str(p) for p in self._char_refs],
+            "groups": per_group,
+        }
+
+    # ── Build full summary ───────────────────────────────────────────────
+
+    def build_summary(
+        self,
+        character_results: Dict[str, Any],
+        style_results: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Combine character + style results into a full benchmark summary."""
+        mock_records = [r for r in self.records if r.is_mock and not r.error]
+        real_records = [r for r in self.records if r.is_real and not r.error]
+
+        mock_scores = [r.score for r in mock_records if r.score is not None]
+        real_scores = [r.score for r in real_records if r.score is not None]
 
         return {
             "run_id": self.run_id,
@@ -480,8 +727,7 @@ class VisionBenchmark:
                 "base_card": str(self.generator.base_card_path),
                 "spec": (
                     self.generator.spec.to_json()
-                    if self.generator.spec
-                    else None
+                    if self.generator.spec else None
                 ),
                 "output_dir": str(self.output_dir),
                 "seed": self.generator.seed,
@@ -492,8 +738,6 @@ class VisionBenchmark:
                     "character_weight": self.mock_scorer.character_weight,
                     "style_weight": self.mock_scorer.style_weight,
                     "mock_factor": getattr(self.mock_scorer, "mock_factor", None),
-                    "is_real": False,
-                    "is_mock": True,
                 },
                 "real": (
                     self.real_scorer.model_info()
@@ -501,11 +745,26 @@ class VisionBenchmark:
                     else None
                 ),
             },
+            "references": {
+                "character": [str(p) for p in self._char_refs],
+                "style": [str(p) for p in self._style_refs],
+                "negative_unrelated": (
+                    str(self._neg_unrelated) if self._neg_unrelated else None
+                ),
+                "negative_different_char": (
+                    str(self._neg_different) if self._neg_different else None
+                ),
+            },
+            "results": {
+                "character": character_results,
+                "style": style_results,
+            },
+            "negative_control_scores": self._collect_negative_controls(),
             "counts": {
                 "total_records": len(self.records),
                 "mock_records": len(mock_records),
                 "real_records": len(real_records),
-                "error_records": len(error_records),
+                "error_records": sum(1 for r in self.records if r.error),
             },
             "scores": {
                 "mock": {
@@ -514,7 +773,6 @@ class VisionBenchmark:
                     "max": round(float(max(mock_scores)), 4) if mock_scores else None,
                     "mean": round(float(sum(mock_scores)) / len(mock_scores), 4)
                     if mock_scores else None,
-                    "responds_to_perturbations": mock_responds,
                 },
                 "real": (
                     {
@@ -523,183 +781,437 @@ class VisionBenchmark:
                         "max": round(float(max(real_scores)), 4) if real_scores else None,
                         "mean": round(float(sum(real_scores)) / len(real_scores), 4)
                         if real_scores else None,
-                        "responds_to_perturbations": real_responds,
                     }
-                    if real_scores
-                    else None
+                    if real_scores else None
                 ),
             },
-            "errors": [
-                {
-                    "candidate": r.candidate.description,
+            "records": [r.to_dict() for r in self.records],
+        }
+
+    def _collect_negative_controls(self) -> List[Dict[str, Any]]:
+        """Extract negative control records from the full record list."""
+        results = []
+        for r in self.records:
+            if r.candidate.param_group == "negative_control" and r.details:
+                results.append({
+                    "label": r.details.get("negative_control", "unknown"),
                     "scorer": r.scorer_name,
-                    "error": r.error,
-                }
-                for r in error_records
-            ],
-            "records": [r.to_dict() for r in self.records],
-        }
+                    "is_real": r.is_real,
+                    "score": round(float(r.score), 4) if r.score is not None else None,
+                    "character_similarity": (
+                        round(float(r.character_similarity), 4)
+                        if r.character_similarity is not None else None
+                    ),
+                    "style_similarity": (
+                        round(float(r.style_similarity), 4)
+                        if r.style_similarity is not None else None
+                    ),
+                })
+        return results
 
-    # -- Save results ---------------------------------------------------------
+    # ── Save ─────────────────────────────────────────────────────────────
 
-    def save_results(self) -> Path:
-        """Write all benchmark results to a JSON file."""
-        results = {
-            "metadata": {
-                "run_id": self.run_id,
-                "timestamp": time.time(),
-                "workspace": str(WORKSPACE),
-                "phase": "3B",
-                "description": (
-                    "Phase 3B Real Vision Scorer benchmark — controlled perturbation "
-                    "test with MockVisionScorer (default) and optionally RealVisionScorer."
-                ),
-            },
-            "scorer_config": {
-                "mock": {
-                    "class": self.mock_scorer.__class__.__name__,
-                    "character_weight": self.mock_scorer.character_weight,
-                    "style_weight": self.mock_scorer.style_weight,
-                },
-                "real": (
-                    self.real_scorer.model_info()
-                    if self.real_scorer and hasattr(self.real_scorer, "model_info")
-                    else None
-                ),
-            },
-            "summary": self._build_summary(),
-            "records": [r.to_dict() for r in self.records],
-        }
-
+    def save_results(self, summary: Dict[str, Any]) -> Path:
         path = self.output_dir / "phase3b_results.json"
         path.write_text(
-            json.dumps(results, indent=2, ensure_ascii=False),
+            json.dumps(summary, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
         logger.info("Results written to %s", path)
         return path
 
+    def write_markdown_report(self, summary: Dict[str, Any]) -> Path:
+        """Write a human-readable markdown report with the quantitative tables."""
+        lines: List[str] = []
+        lines.append("# Phase 3B Vision Benchmark Report")
+        lines.append("")
+        lines.append(f"Run ID: `{summary['run_id']}`")
+        lines.append(f"Timestamp: {time.ctime(summary['timestamp'])}")
+        lines.append("")
+        lines.append("## Setup")
+        lines.append("")
+        lines.append(f"- **Base card**: `{summary['generator']['base_card']}`")
+        lines.append(f"- **Seed**: {summary['generator']['seed']}")
+        lines.append(f"- **Mock scorer**: {summary['scorers']['mock']['class']} "
+                     f"(char_weight={summary['scorers']['mock']['character_weight']}, "
+                     f"style_weight={summary['scorers']['mock']['style_weight']})")
+        if summary['scorers']['real']:
+            r = summary['scorers']['real']
+            lines.append(f"- **Real scorer**: {r.get('model_family', '?')} "
+                         f"`{r.get('model_variant', '?')}` "
+                         f"({r.get('provider', '?')})")
+            lines.append(f"  - Model path: `{r.get('model_path', '?')}`")
+            lines.append(f"  - Model exists: {r.get('model_exists', '?')}")
+            lines.append(f"  - Input shape: {r.get('input_shape', '?')}")
+            lines.append(f"  - Output shape: {r.get('output_shape', '?')}")
+            lines.append(f"  - Preprocessing: {r.get('preprocessing', '?')}")
+        else:
+            lines.append("- **Real scorer**: NOT USED")
+        lines.append("")
+        lines.append("### References (independent — never self-referenced)")
+        lines.append("")
+        lines.append("| Type | Path |")
+        lines.append("|------|------|")
+        for ref in summary['references']['character']:
+            lines.append(f"| Character | `{Path(ref).name}` |")
+        for ref in summary['references']['style']:
+            lines.append(f"| Style | `{Path(ref).name}` |")
+        if summary['references']['negative_unrelated']:
+            lines.append(f"| Negative (unrelated) | `{Path(summary['references']['negative_unrelated']).name}` |")
+        if summary['references']['negative_different_char']:
+            lines.append(f"| Negative (different char) | `{Path(summary['references']['negative_different_char']).name}` |")
+        lines.append("")
 
-# -- CLI ----------------------------------------------------------------------
+        # ── Negative control scores ──
+        nc = summary.get("negative_control_scores", [])
+        if nc:
+            lines.append("## Negative Control Scores")
+            lines.append("")
+            lines.append("These scores establish the lower bound: what similarity do we")
+            lines.append("get for images that should NOT match the references?")
+            lines.append("")
+            lines.append("| Label | Scorer | Real? | Score | Char Sim | Style Sim |")
+            lines.append("|-------|--------|-------|-------|----------|-----------|")
+            for entry in nc:
+                lines.append(
+                    f"| {entry['label']} | {entry['scorer']} | "
+                    f"{'Yes' if entry['is_real'] else 'No'} | "
+                    f"{entry['score']} | {entry['character_similarity']} | "
+                    f"{entry['style_similarity']} |"
+                )
+            lines.append("")
 
+        # ── Character benchmark table ──
+        char_res = summary.get("results", {}).get("character", {})
+        if char_res and char_res.get("groups"):
+            lines.append("## Character Similarity Benchmark")
+            lines.append("")
+            lines.append("Each row is one perturbation candidate scored against the")
+            lines.append("independent character reference images.  `image_diff` measures")
+            lines.append("mean absolute pixel difference vs the baseline render.")
+            lines.append("")
+            lines.append("### Interpretation thresholds")
+            lines.append("")
+            lines.append("| Δ (clip_delta) | Interpretation |")
+            lines.append("|----------------|----------------|")
+            lines.append("| < 0.005 | Negligible — cannot distinguish from numerical noise |")
+            lines.append("| 0.005–0.02 | Weak response |")
+            lines.append("| 0.02–0.05 | Potentially meaningful |")
+            lines.append("| > 0.05 | Strong response |")
+            lines.append("")
+
+            for group_name, gdata in char_res["groups"].items():
+                lines.append(f"#### {group_name}")
+                lines.append("")
+                lines.append(f"Descriptors: {', '.join(gdata['descriptors'])}")
+                lines.append(f"Perturbed parameter index: {gdata['param_index']}")
+                lines.append("")
+                lines.append("| Delta | label | image_diff (MAD) | image_diff (%) | "
+                             "Mock score | Mock char | Mock style | "
+                             "Real score | Real char | Real style |")
+                lines.append("|-------|-------|------------------|----------------|-------------|"
+                             "------------|-------------|-------------"
+                             "|------------|------------|------------"
+                             "|")
+                for row in gdata["table"]:
+                    lines.append(
+                        f"| {row['delta']:+.2f} | {row['label']} | "
+                        f"{row['image_diff_mad']} | {row['image_diff_pct']} | "
+                        f"{row['mock_score']} | {row['mock_char']} | {row['mock_style']} | "
+                        f"{row['real_score']} | {row['real_char']} | {row['real_style']} |"
+                    )
+                lines.append("")
+                mock = gdata.get("mock", {})
+                real = gdata.get("real")
+                lines.append("**Mock summary**: values="
+                             f"{mock.get('values', [])}  "
+                             f"delta={mock.get('delta')}  "
+                             f"responds={mock.get('responds')}")
+                if real:
+                    lines.append("**Real summary**: values="
+                                 f"{real.get('values', [])}  "
+                                 f"delta={real.get('delta')}  "
+                                 f"responds={real.get('responds')}")
+                lines.append("")
+
+        # ── Style benchmark table ──
+        style_res = summary.get("results", {}).get("style", {})
+        if style_res and style_res.get("groups"):
+            lines.append("## Style Similarity Benchmark")
+            lines.append("")
+            lines.append("Each row is one perturbation candidate scored against the")
+            lines.append("independent style reference images.")
+            lines.append("")
+            for group_name, gdata in style_res["groups"].items():
+                lines.append(f"#### {group_name}")
+                lines.append("")
+                lines.append(f"Descriptors: {', '.join(gdata['descriptors'])}")
+                lines.append("")
+                lines.append("| Delta | label | image_diff (MAD) | image_diff (%) | "
+                             "Mock score | Mock char | Mock style | "
+                             "Real score | Real char | Real style |")
+                lines.append("|-------|-------|------------------|----------------|-------------|"
+                             "------------|-------------|-------------"
+                             "|------------|------------|------------"
+                             "|")
+                for row in gdata["table"]:
+                    lines.append(
+                        f"| {row['delta']:+.2f} | {row['label']} | "
+                        f"{row['image_diff_mad']} | {row['image_diff_pct']} | "
+                        f"{row['mock_score']} | {row['mock_char']} | {row['mock_style']} | "
+                        f"{row['real_score']} | {row['real_char']} | {row['real_style']} |"
+                    )
+                lines.append("")
+                mock = gdata.get("mock", {})
+                real = gdata.get("real")
+                lines.append("**Mock summary**: values="
+                             f"{mock.get('values', [])}  "
+                             f"delta={mock.get('delta')}  "
+                             f"responds={mock.get('responds')}")
+                if real:
+                    lines.append("**Real summary**: values="
+                                 f"{real.get('values', [])}  "
+                                 f"delta={real.get('delta')}  "
+                                 f"responds={real.get('responds')}")
+                lines.append("")
+
+        # ── Score distribution ──
+        sc = summary.get("scores", {})
+        lines.append("## Score Distribution")
+        lines.append("")
+        if sc.get("mock"):
+            m = sc["mock"]
+            lines.append(f"- **MockVisionScorer**: min={m['min']}  max={m['max']}  "
+                         f"mean={m['mean']}  n={len(m['values'])}")
+        if sc.get("real"):
+            r = sc["real"]
+            lines.append(f"- **RealVisionScorer**: min={r['min']}  max={r['max']}  "
+                         f"mean={r['mean']}  n={len(r['values'])}")
+        lines.append("")
+
+        # ── Reproducibility metadata ──
+        lines.append("## Reproducibility")
+        lines.append("")
+        lines.append(f"- **Seed**: {summary['generator']['seed']}")
+        lines.append(f"- **Model family**: "
+                     f"{summary['scorers']['real'].get('model_family', 'N/A') if summary['scorers']['real'] else 'N/A'}")
+        lines.append(f"- **Model variant**: "
+                     f"{summary['scorers']['real'].get('model_variant', 'N/A') if summary['scorers']['real'] else 'N/A'}")
+        lines.append(f"- **Provider**: "
+                     f"{summary['scorers']['real'].get('provider', 'N/A') if summary['scorers']['real'] else 'N/A'}")
+        lines.append(f"- **Preprocessing**: "
+                     f"{summary['scorers']['real'].get('preprocessing', 'N/A') if summary['scorers']['real'] else 'N/A'}")
+        lines.append(f"- **Input shape**: "
+                     f"{summary['scorers']['real'].get('input_shape', 'N/A') if summary['scorers']['real'] else 'N/A'}")
+        lines.append(f"- **Output shape**: "
+                     f"{summary['scorers']['real'].get('output_shape', 'N/A') if summary['scorers']['real'] else 'N/A'}")
+        lines.append(f"- **Character weight**: {summary['scorers']['mock']['character_weight']}")
+        lines.append(f"- **Style weight**: {summary['scorers']['mock']['style_weight']}")
+        lines.append("")
+
+        # ── Diagnostic summary ──
+        lines.append("## Diagnostic Summary")
+        lines.append("")
+        lines.append("This benchmark is diagnostic, not a pass/fail test.  The following")
+        lines.append("observations are recorded as findings, not failures:")
+        lines.append("")
+
+        all_groups = []
+        for group_name, gdata in char_res.get("groups", {}).items():
+            all_groups.append(("character", group_name, gdata))
+        for group_name, gdata in style_res.get("groups", {}).items():
+            all_groups.append(("style", group_name, gdata))
+
+        for bench_type, gname, gdata in all_groups:
+            real = gdata.get("real")
+            if real and real.get("delta") is not None:
+                d = real["delta"]
+                if d < 0.005:
+                    interp = "negligible CLIP response — ViT-B/32 provides little signal for this parameter under this reference/render setup"
+                elif d < 0.02:
+                    interp = "weak CLIP response"
+                elif d < 0.05:
+                    interp = "potentially meaningful CLIP response"
+                else:
+                    interp = "strong CLIP response"
+                lines.append(f"- **{bench_type}/{gname}**: real δ={d:.4f} — {interp}")
+            elif real:
+                lines.append(f"- **{bench_type}/{gname}**: real scorer produced no varying scores (all ~1.0 or all equal)")
+
+        lines.append("")
+        lines.append("### Important caveat")
+        lines.append("")
+        lines.append("CLIP image-image cosine similarity is a **visual embedding similarity**")
+        lines.append("measure.  It captures composition, colors, character identity, and broad")
+        lines.append("visual appearance.  It does **not** reliably isolate the specific 3D-art-")
+        lines.append("style dimensions we ultimately care about (silhouette, rendering style,")
+        lines.append("color relationships).  A high CLIP score does not mean the candidate")
+        lines.append("matches the target artist's style.  Phase 3C must inspect what CLIP")
+        lines.append("actually responds to before building a closed-loop optimizer on top of it.")
+        lines.append("")
+
+        md_path = self.output_dir / "phase3b_results.md"
+        md_path.write_text("\n".join(lines), encoding="utf-8")
+        logger.info("Markdown report written to %s", md_path)
+        return md_path
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Phase 3B Real Vision Scorer benchmark",
+        description="Phase 3B Real Vision Scorer benchmark (corrected methodology)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
 
     ap.add_argument(
-        "--base-card",
-        type=Path,
-        required=True,
-        help="Path to a Koikatsu base card (.kkpe or .png) to use as the structural base.",
+        "--base-card", type=Path, required=True,
+        help="Path to a Koikatsu base card (.kkpe or .png).",
     )
     ap.add_argument(
-        "--output-dir",
-        type=Path,
-        default=Path("benchmarks/phase3b_output"),
-        help="Directory for generated candidates and results (default: benchmarks/phase3b_output).",
+        "--output-dir", type=Path,
+        default=Path("benchmark_results"),
+        help="Directory for candidates and results (default: benchmark_results).",
     )
     ap.add_argument(
-        "--deltas",
-        type=float,
-        nargs="+",
-        default=[-0.1, 0.0, 0.1],
-        help="Delta values to test per group (default: -0.1 0.0 0.1).",
+        "--deltas", type=float, nargs="+",
+        default=[-0.15, 0.0, 0.15],
+        help="Delta values to test per group (default: -0.15 0.0 0.15).",
     )
     ap.add_argument(
-        "--param-index",
-        type=int,
-        default=0,
+        "--param-index", type=int, default=0,
         help="Which descriptor index within each group to perturb (default: 0).",
     )
     ap.add_argument(
-        "--groups",
-        type=str,
-        nargs="+",
+        "--character-groups", type=str, nargs="+",
+        default=CHARACTER_GROUPS,
+        help=f"Groups for character benchmark (default: {' '.join(CHARACTER_GROUPS)}).",
+    )
+    ap.add_argument(
+        "--style-groups", type=str, nargs="+",
+        default=STYLE_GROUPS,
+        help=f"Groups for style benchmark (default: {' '.join(STYLE_GROUPS)}).",
+    )
+    ap.add_argument(
+        "--character-refs", type=str, nargs="+",
         default=None,
-        help="Space-separated group names to test (default: all groups).",
+        help="Space-separated character reference image paths. "
+             "Defaults to MartaLorente.png.",
     )
     ap.add_argument(
-        "--seed",
-        type=int,
-        default=42,
-        help="RNG seed for deterministic candidate generation (default: 42).",
+        "--style-refs", type=str, nargs="+",
+        default=None,
+        help="Space-separated style reference image paths. "
+             "Defaults to IA2_flat Elano Alex.",
     )
     ap.add_argument(
-        "--character-weight",
-        type=float,
-        default=0.7,
-        help="Weight for character similarity dimension (default: 0.7).",
+        "--negative-unrelated", type=str, default=None,
+        help="Path to an unrelated image for negative control. "
+             "Defaults to blocks/face_image.png.",
     )
     ap.add_argument(
-        "--style-weight",
-        type=float,
-        default=0.3,
-        help="Weight for style similarity dimension (default: 0.3).",
+        "--negative-different-char", type=str, default=None,
+        help="Path to a different character image for negative control. "
+             "Defaults to renders/tamao_front_v2.png.",
+    )
+    ap.add_argument(
+        "--seed", type=int, default=42,
+        help="RNG seed for deterministic generation (default: 42).",
+    )
+    ap.add_argument(
+        "--character-weight", type=float, default=0.7,
+        help="Character similarity weight (default: 0.7).",
+    )
+    ap.add_argument(
+        "--style-weight", type=float, default=0.3,
+        help="Style similarity weight (default: 0.3).",
     )
 
     # Real scorer options
-    ap.add_argument(
-        "--use-real",
-        action="store_true",
-        default=False,
-        help="Attempt RealVisionScorer in addition to MockVisionScorer.",
-    )
-    ap.add_argument(
-        "--real-model",
-        type=Path,
-        default=None,
-        help="Path to an ONNX vision model for RealVisionScorer.",
-    )
-    ap.add_argument(
-        "--real-model-family",
-        type=str,
-        default="unknown_onnx",
-        help="Model family label for RealVisionScorer metadata (default: unknown_onnx).",
-    )
-    ap.add_argument(
-        "--real-model-variant",
-        type=str,
-        default="unspecified",
-        help="Model variant string for RealVisionScorer metadata.",
-    )
-
-    # Reference image options (for real scorer provenance)
-    ap.add_argument(
-        "--character-refs",
-        type=str,
-        nargs="+",
-        default=None,
-        help="Space-separated character reference image paths for RealVisionScorer.",
-    )
-    ap.add_argument(
-        "--style-refs",
-        type=str,
-        nargs="+",
-        default=None,
-        help="Space-separated style reference image paths for RealVisionScorer.",
-    )
+    ap.add_argument("--use-real", action="store_true", default=False,
+                    help="Attempt RealVisionScorer in addition to Mock.")
+    ap.add_argument("--real-model", type=Path, default=None,
+                    help="Path to ONNX vision model for RealVisionScorer.")
+    ap.add_argument("--real-model-family", type=str, default="clip",
+                    help="Model family label (default: clip).")
+    ap.add_argument("--real-model-variant", type=str, default="ViT-B/32",
+                    help="Model variant string (default: ViT-B/32).")
 
     args = ap.parse_args()
 
-    # Validate base card
+    # ── Validate base card ──
     if not args.base_card.exists():
         logger.error("Base card not found: %s", args.base_card)
         sys.exit(1)
 
-    # Build generator
-    logger.info("Building CandidateGenerator with base_card=%s, seed=%s",
-                 args.base_card, args.seed)
+    # ── Resolve reference paths ──
+    char_refs = []
+    if args.character_refs:
+        for p in args.character_refs:
+            cp = Path(p)
+            if cp.exists():
+                char_refs.append(cp)
+            else:
+                logger.warning("Character ref not found: %s — skipping", cp)
+    if not char_refs:
+        if DEFAULT_CHARACTER_REF.exists():
+            char_refs.append(DEFAULT_CHARACTER_REF)
+            logger.info("Using default character ref: %s", DEFAULT_CHARACTER_REF)
+        else:
+            logger.error("No character reference images available.")
+            sys.exit(1)
+
+    style_refs = []
+    if args.style_refs:
+        for p in args.style_refs:
+            cp = Path(p)
+            if cp.exists():
+                style_refs.append(cp)
+            else:
+                logger.warning("Style ref not found: %s — skipping", cp)
+    if not style_refs:
+        if DEFAULT_STYLE_REF.exists():
+            style_refs.append(DEFAULT_STYLE_REF)
+            logger.info("Using default style ref: %s", DEFAULT_STYLE_REF)
+        else:
+            logger.error("No style reference images available.")
+            sys.exit(1)
+
+    neg_unrelated = None
+    if args.negative_unrelated:
+        pu = Path(args.negative_unrelated)
+        if pu.exists():
+            neg_unrelated = pu
+        else:
+            logger.warning("Negative unrelated not found: %s", pu)
+    if neg_unrelated is None and DEFAULT_NEGATIVE_UNRELATED.exists():
+        neg_unrelated = DEFAULT_NEGATIVE_UNRELATED
+        logger.info("Using default negative unrelated: %s", neg_unrelated)
+
+    neg_different = None
+    if args.negative_different_char:
+        pd = Path(args.negative_different_char)
+        if pd.exists():
+            neg_different = pd
+        else:
+            logger.warning("Negative different-char not found: %s", pd)
+    if neg_different is None and DEFAULT_NEGATIVE_DIFFERENT.exists():
+        neg_different = DEFAULT_NEGATIVE_DIFFERENT
+        logger.info("Using default negative different-char: %s", neg_different)
+
+    # ── Build generator ──
+    logger.info("Building CandidateGenerator: base_card=%s, seed=%s",
+                args.base_card, args.seed)
     generator = CandidateGenerator(
         base_card_path=args.base_card,
         output_dir=args.output_dir,
         seed=args.seed,
     )
 
-    # Build scorers
+    # ── Build scorers ──
     mock_scorer = MockVisionScorer(
         character_weight=args.character_weight,
         style_weight=args.style_weight,
@@ -707,11 +1219,11 @@ def main() -> None:
         name="mock",
     )
 
-    real_scorer: Optional[RealVisionScorer] = None
+    real_scorer = None
     if args.use_real:
         if args.real_model and args.real_model.exists():
-            logger.info("Building RealVisionScorer with model=%s",
-                         args.real_model)
+            logger.info("Building RealVisionScorer: model=%s family=%s variant=%s",
+                        args.real_model, args.real_model_family, args.real_model_variant)
             real_scorer = make_real_scorer(
                 model_path=args.real_model,
                 character_weight=args.character_weight,
@@ -721,124 +1233,144 @@ def main() -> None:
             )
         else:
             logger.warning(
-                "RealVisionScorer requested (--use-real) but no valid model path "
-                "provided.  --real-model must point to an existing ONNX model file. "
-                "Skipping real scorer attempt."
+                "RealVisionScorer requested but no valid --real-model path. "
+                "Skipping real scorer."
             )
 
-    # Build benchmark
+    # ── Build benchmark ──
     bench = VisionBenchmark(
         generator=generator,
         mock_scorer=mock_scorer,
         real_scorer=real_scorer,
         output_dir=args.output_dir,
         run_id=f"phase3b_{args.seed}",
+        character_ref_paths=char_refs,
+        style_ref_paths=style_refs,
+        negative_unrelated=neg_unrelated,
+        negative_different_char=neg_different,
     )
-    # Wire reference paths from CLI args
-    if args.character_refs:
-        bench._character_ref_paths = [Path(p) for p in args.character_refs]
-    if args.style_refs:
-        bench._style_ref_paths = [Path(p) for p in args.style_refs]
 
-    # Run
-    groups = args.groups or [g.name for g in ALL_PARAMETER_GROUPS]
-    summary = bench.run(
-        groups=groups,
+    # ── Run character benchmark ──
+    char_results = bench.run_character_benchmark(
+        groups=args.character_groups,
         deltas=args.deltas,
         param_index=args.param_index,
     )
 
-    # Save
-    results_path = bench.save_results()
+    # ── Run style benchmark ──
+    style_results = bench.run_style_benchmark(
+        groups=args.style_groups,
+        deltas=args.deltas,
+        param_index=args.param_index,
+    )
 
-    # Print summary to stdout
+    # ── Build summary ──
+    summary = bench.build_summary(char_results, style_results)
+
+    # ── Save ──
+    results_path = bench.save_results(summary)
+    md_path = bench.write_markdown_report(summary)
+
+    # ── Print summary to stdout ──
     print()
     print("=" * 60)
-    print("PHASE 3B VISION BENCHMARK SUMMARY")
+    print("PHASE 3B VISION BENCHMARK — CORRECTED METHODOLOGY")
     print("=" * 60)
     print(f"Run ID: {summary['run_id']}")
     print(f"Base card: {summary['generator']['base_card']}")
     print(f"Output: {results_path}")
     print()
-    print(f"Mock scorer:   {summary['scorers']['mock']['class']}")
+    print(f"Mock scorer: {summary['scorers']['mock']['class']}")
     if summary['scorers']['real']:
-        print(f"Real scorer:   {summary['scorers']['real']['model_family']} "
-              f"({summary['scorers']['real']['model_variant']})")
-        print(f"  Model path:  {summary['scorers']['real']['model_path']}")
-        print(f"  Model exists: {summary['scorers']['real']['model_exists']}")
+        r = summary['scorers']['real']
+        print(f"Real scorer: {r['model_family']} ({r['model_variant']})")
+        print(f"  Model path: {r['model_path']}")
+        print(f"  Model exists: {r['model_exists']}")
+        print(f"  Preprocessing: {r.get('preprocessing', 'N/A')}")
+        print(f"  Input shape: {r.get('input_shape', 'N/A')}")
+        print(f"  Output shape: {r.get('output_shape', 'N/A')}")
     else:
-        print("Real scorer:   NOT USED (either --use-real not set, or no model)")
+        print("Real scorer: NOT USED")
     print()
-    print(f"Records: {summary['counts']['total_records']} total "
-          f"({summary['counts']['mock_records']} mock, "
-          f"{summary['counts']['real_records']} real, "
-          f"{summary['counts']['error_records']} errors)")
+    print("References (independent — never self-referenced):")
+    for ref in summary['references']['character']:
+        print(f"  Character: {Path(ref).name}")
+    for ref in summary['references']['style']:
+        print(f"  Style: {Path(ref).name}")
     print()
-    print("MockVisionScorer results:")
-    ms = summary["scores"]["mock"]
-    print(f"  Count: {len(ms['values']) if ms['values'] else 0}")
-    if ms['values']:
-        print(f"  Min:   {ms['min']}")
-        print(f"  Max:   {ms['max']}")
-        print(f"  Mean:  {ms['mean']}")
-        print(f"  Responds to perturbations: {ms['responds_to_perturbations']}")
-    print()
-    if summary["scores"]["real"]:
-        rs = summary["scores"]["real"]
-        print("RealVisionScorer results:")
-        print(f"  Count: {len(rs['values']) if rs['values'] else 0}")
-        if rs['values']:
-            print(f"  Min:   {rs['min']}")
-            print(f"  Max:   {rs['max']}")
-            print(f"  Mean:  {rs['mean']}")
-            print(f"  Responds to perturbations: {rs['responds_to_perturbations']}")
-        print()
-    if summary["errors"]:
-        print("ERRORS:")
-        for e in summary["errors"]:
-            print(f"  [{e['scorer']}] {e['candidate']}: {e['error']}")
+
+    # ── Negative controls ──
+    nc = summary.get("negative_control_scores", [])
+    if nc:
+        print("Negative controls:")
+        for entry in nc:
+            print(f"  {entry['label']} ({'real' if entry['is_real'] else 'mock'}): "
+                  f"score={entry['score']} char={entry['character_similarity']} "
+                  f"style={entry['style_similarity']}")
         print()
 
-    # Final verdict
+    # ── Per-group results ──
     print("-" * 60)
-    mock_responds = ms.get("responds_to_perturbations", False)
-    real_responds = (summary["scores"]["real"] or {}).get("responds_to_perturbations")
-
-    if mock_responds:
-        print("MockVisionScorer: RESPONDS to controlled changes (expected — it's")
-        print("  deterministic and derives scores from the analysis targets embedded")
-        print("  in VisionScoreInput.  This verifies framework mechanics, NOT vision.")
-    else:
-        print("MockVisionScorer: did NOT respond to controlled changes — unexpected.")
-        print("  Check that the perturbation candidates were generated with actual deltas.")
-
-    if real_responds is None:
-        print("RealVisionScorer: NOT TESTED — no model was available or --use-real")
-        print("  was not set.  The scorer interface is implemented and ready, but no")
-        print("  real vision evaluation was performed.")
-        print()
-        print("To run a real vision benchmark:")
-        print("  1. Obtain a suitable ONNX vision model (CLIP/SIGLIP/BLIP-style).")
-        print("  2. Pass --use-real --real-model path/to/model.onnx")
-        print("  3. The benchmark will attempt inference and record results.")
-    elif real_responds:
-        print("RealVisionScorer: RESPONDS to controlled changes — the model produces")
-        print("  different scores for different perturbations.  Further analysis needed")
-        print("  to determine whether the responses are in the EXPECTED dimensions.")
-    else:
-        print("RealVisionScorer: does NOT respond to controlled changes — the model")
-        print("  produces similar scores across perturbations.  This needs investigation")
-        print("  before Phase 3C optimization can rely on it.")
+    print("CHARACTER BENCHMARK")
     print("-" * 60)
+    char_res = summary.get("results", {}).get("character", {})
+    for gname, gdata in char_res.get("groups", {}).items():
+        print(f"\n  {gname}:")
+        print(f"    Descriptors: {', '.join(gdata['descriptors'])}")
+        mock = gdata.get("mock", {})
+        real = gdata.get("real")
+        print(f"    Mock: values={mock.get('values')}  delta={mock.get('delta')}  "
+              f"responds={mock.get('responds')}")
+        if real:
+            print(f"    Real: values={real.get('values')}  delta={real.get('delta')}  "
+                  f"responds={real.get('responds')}")
 
-    # Exit with non-zero if real was attempted and failed everywhere
-    if args.use_real and summary["counts"]["error_records"] > 0:
-        if all(r.error for r in bench.records if r.is_real):
-            logger.warning(
-                "RealVisionScorer failed on ALL candidates.  This is expected when "
-                "no suitable ONNX model is available.  The scorer interface is ready "
-                "for when a model IS placed."
-            )
+    print()
+    print("-" * 60)
+    print("STYLE BENCHMARK")
+    print("-" * 60)
+    style_res = summary.get("results", {}).get("style", {})
+    for gname, gdata in style_res.get("groups", {}).items():
+        print(f"\n  {gname}:")
+        print(f"    Descriptors: {', '.join(gdata['descriptors'])}")
+        mock = gdata.get("mock", {})
+        real = gdata.get("real")
+        print(f"    Mock: values={mock.get('values')}  delta={mock.get('delta')}  "
+              f"responds={mock.get('responds')}")
+        if real:
+            print(f"    Real: values={real.get('values')}  delta={real.get('delta')}  "
+                  f"responds={real.get('responds')}")
+
+    print()
+    print("=" * 60)
+    print("DIAGNOSTIC NOTES")
+    print("=" * 60)
+
+    all_groups = []
+    for gname, gdata in char_res.get("groups", {}).items():
+        all_groups.append(("character", gname, gdata))
+    for gname, gdata in style_res.get("groups", {}).items():
+        all_groups.append(("style", gname, gdata))
+
+    for btype, gname, gdata in all_groups:
+        real = gdata.get("real")
+        if real and real.get("delta") is not None:
+            d = real["delta"]
+            if d < 0.005:
+                interp = "negligible — ViT-B/32 provides little signal here"
+            elif d < 0.02:
+                interp = "weak response"
+            elif d < 0.05:
+                interp = "potentially meaningful"
+            else:
+                interp = "strong response"
+            print(f"  {btype}/{gname}: real δ={d:.4f} — {interp}")
+        elif real:
+            print(f"  {btype}/{gname}: real scorer produced no varying scores")
+
+    print()
+    print(f"Full results: {results_path}")
+    print(f"Markdown report: {md_path}")
 
 
 if __name__ == "__main__":
