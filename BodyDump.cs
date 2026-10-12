@@ -76,11 +76,11 @@ using BepInEx;
 
 namespace RuntimeBodyDumpNs
 {
-    [BepInPlugin("com.example.bodydump", "KkBodyDump", "0.2.1")]
+    [BepInPlugin("com.example.bodydump", "KkBodyDump", "0.2.2")]
     public class BodyDumpPlugin : BaseUnityPlugin
     {
         public const string GUID = "com.example.bodydump";
-        public const string Version = "0.2.1";
+        public const string Version = "0.2.2";
 
         private static BepInEx.Logging.ManualLogSource Log =
             BepInEx.Logging.Logger.CreateLogSource("KkBodyDump");
@@ -412,13 +412,35 @@ namespace RuntimeBodyDumpNs
             // downstream trusts. A truncated, unbalanced or separator-broken
             // artifact would otherwise be hashed, recorded as a success, and
             // only fail much later in the offline reader - far from its cause.
+            //
+            // THE GUARD IS NOT WEAKENED BY ANYTHING BELOW. A malformed artifact
+            // is still refused, still never written to the normal output path,
+            // and still never hashed as a success. What changes is that the
+            // offending text is PRESERVED instead of discarded, because two
+            // consecutive captures failed with "brace depth -1" and the cause
+            // could not be identified by reading the serializer - it could only
+            // be identified by reading the artifact it actually produced.
             string bad = JsonDefect(artifact);
             if (bad == null) bad = ElementSeparatorDefect(artifact);
             if (bad != null)
             {
-                Log.LogError("artifact " + name + " malformed: " + bad);
+                // DIAGNOSTIC-ONLY. Writes the exact rejected text to a separate
+                // diagnostic file and reports where to find it. Nothing about
+                // this path can make a bad artifact acceptable.
+                string diagPath;
+                try
+                {
+                    diagPath = WriteDiagnostic(name, artifact, bad);
+                }
+                catch (Exception e)
+                {
+                    diagPath = "(diagnostic write failed: " + Safe(e) + ")";
+                }
+                Log.LogError("artifact " + name + " malformed: " + bad
+                             + "; preserved at " + diagPath);
                 WriteResponse(path, false,
-                              "MALFORMED_ARTIFACT: " + bad);
+                              "MALFORMED_ARTIFACT: " + bad
+                              + " (preserved: " + diagPath + ")");
                 return;
             }
 
@@ -554,6 +576,18 @@ namespace RuntimeBodyDumpNs
             int sub = baked.subMeshCount;
 
             var sb = new StringBuilder(1 << 20);
+            // THE DOCUMENT'S OPENING BRACE. Every other Append below writes a
+            // FRAGMENT - a key, a value, or a nested close - and the last one
+            // closes the document. This line was MISSING, so the artifact was
+            // one '}' too many and JsonDefect reported "brace depth -1" on
+            // every capture. Root cause recorded in
+            // koikatsuDressMaker/test_runs/015_m12_common_space/logs/m12_root_cause.md
+            //
+            // It is easy to miss because everything between here and the final
+            // Append is correctly balanced: each nested object returns the
+            // running depth to 0, so the only visible effect is that the last
+            // line drives it to -1.
+            sb.Append("{");
             // Schema 2. Version 1 recorded the bind pose but NOT the current pose,
             // which made a posed body and a bind-space garment impossible to place
             // in one space (the M11 blocker P1-POSE-SPACE-MISMATCH). Version 2 adds
@@ -616,7 +650,8 @@ namespace RuntimeBodyDumpNs
               .Append(smr.sharedMesh.blendShapeCount).Append(",\n");
             sb.Append("  \"source_vertex_count\": ")
               .Append(smr.sharedMesh.vertexCount).Append(",\n");
-            sb.Append("  \"baked_vertex_count\": ").Append(verts.Length).Append(",\n");
+            sb.Append("  \"baked_vertex_count\": ").Append(verts.Length)
+              .Append(",\n");
             sb.Append("  \"bones\": [");
             Transform[] bones = smr.bones;
             for (int i = 0; i < bones.Length; i++)
@@ -624,6 +659,7 @@ namespace RuntimeBodyDumpNs
                 if (i > 0) sb.Append(",");
                 sb.Append("\n   ").Append(JStr(bones[i].name));
             }
+            // Bare bracket. The separator belongs to the next Append.
             sb.Append("\n  ]");
             sb.Append(",\n  \"bindposes\": [");
             Matrix4x4[] bps = smr.sharedMesh.bindposes;
@@ -632,23 +668,38 @@ namespace RuntimeBodyDumpNs
                 if (i > 0) sb.Append(",");
                 sb.Append("\n   ").Append(M4(bps[i]));
             }
-            // The closing bracket and the separator are ONE decision, and it is
-            // made here rather than at the point of use.
+            // THE RULE for this whole function:
             //
-            // This array used to close with "\n  ],\n", which carried the comma
-            // separating it from the next key. Schema 2 added two arrays after
-            // it and the first began with its own ",", producing "],,"  and the
-            // malformed artifact reported as "brace depth -1" on the first
-            // v0.2.0 capture.
+            //   every array close emits a BARE bracket, and the following
+            //   Append emits the separator exactly once.
             //
-            // Note what caught it and what did not. JsonDefect only walks
-            // braces, and a stray comma between a key and its value leaves the
-            // brace count perfectly balanced - so the plugin's PRIMARY gate
-            // passed a corrupt artifact. ElementSeparatorDefect, added in M11,
-            // is what rejected it. That guard has now earned its keep twice.
+            // The close used to carry its own separator ("\n  ],\n") while
+            // each array added afterwards began with another ",", producing a
+            // comma directly after a comma. That is now fixed at every site.
             //
-            // The rule from here on: this close emits NO separator, and the next
-            // Append emits it exactly once.
+            // BUT FIXING IT DID NOT FIX THE CAPTURE. v0.2.1 failed with the
+            // identical "brace depth -1", so that doubled comma was never the
+            // reported cause.
+            //
+            // THE ANSWER, and it was not the doubled comma.
+            //
+            // JsonDefect counts '{' and '[' as opens and '}' and ']' as closes,
+            // so depth can only go NEGATIVE when a close outlives its open. An
+            // extra close at the end and a "skinning" object left unclosed BOTH
+            // report None - they cannot produce "brace depth -1". Only a
+            // DROPPED opening delimiter produces this message.
+            //
+            // The dropped opening delimiter was the DOCUMENT'S OWN '{': see the
+            // sb.Append("{") at the top of this function. Three speculative
+            // fixes were made before anyone looked at which delimiter was
+            // actually missing; none of them was it.
+            //
+            // m11/check_artifact_serialisation.py now derives this from the
+            // source rather than transcribing it by hand - the hand
+            // transcription contained the very '{' that the code lacked, which
+            // is why it validated the broken document. WriteDiagnostic remains
+            // in place: if this ever regresses again, the rejected text is
+            // preserved rather than discarded.
             sb.Append("\n  ]");
 
             // ---- schema 2: the current pose ---------------------------------
@@ -781,6 +832,134 @@ namespace RuntimeBodyDumpNs
 
         // =============================================================
         // helpers
+
+        // Write a REJECTED artifact to disk, unmodified, for offline analysis.
+        //
+        // The text is written byte for byte as BuildArtifact produced it. No
+        // repair, no normalisation, no truncation: an analysis of the exact
+        // string the guard saw is the only thing worth having, and anything
+        // that "helpfully" fixed it up before saving would destroy the
+        // evidence.
+        //
+        // Path discipline:
+        //   * a DIRECTORY of its own, never the normal out/ artifact path, so a
+        //     rejected string can never be mistaken for a usable capture;
+        //   * a timestamped filename, so a second failure cannot overwrite the
+        //     first and the two can be compared;
+        //   * the response reports the path and a sha256, so the file on disk
+        //     can be tied to the message that produced it.
+        //
+        // Nothing but geometry and bone names is written, which is what
+        // BuildArtifact emits; no character, coordinate-card or user data is
+        // involved. It stays in the game's runtime_body_dump directory.
+        private string WriteDiagnostic(string name, string artifact,
+                                       string defect)
+        {
+            string dir = Path.Combine(_outDir, "malformed");
+            Directory.CreateDirectory(dir);
+            // yyyyMMdd-HHmmss-fff so two failures in one session both survive.
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff",
+                                                 CultureInfo.InvariantCulture);
+            string safe = SanitizeForFileName(name);
+            string file = Path.Combine(dir, stamp + "_" + safe + ".malformed.json");
+
+            // Write to a temporary name first, then move into place, so a
+            // reader can never observe a half-written diagnostic.
+            string tmp = file + ".part";
+            File.WriteAllText(tmp, artifact);
+            if (File.Exists(file)) File.Delete(file);
+            File.Move(tmp, file);
+
+            string where = "";
+            string around = "";
+            int at = FirstStructuralAnomaly(artifact);
+            if (at >= 0)
+            {
+                where = " first anomaly near offset " + at;
+                around = " context " + Excerpt(artifact, at);
+            }
+
+            Log.LogError("malformed diagnostic " + Path.GetFileName(file)
+                         + " bytes=" + artifact.Length
+                         + " sha256=" + Sha256Hex(artifact)
+                         + " defect=" + defect + where
+                         + " (no fix applied; the text is as built)");
+            Log.LogInfo(around);
+
+            return file + " bytes=" + artifact.Length
+                   + " sha256=" + Sha256Hex(artifact)
+                   + " defect=" + defect + where;
+        }
+
+        // The `name` in a job file is UNTRUSTED input - it comes from Hermes -
+        // so it is reduced to characters that cannot escape the diagnostic
+        // directory. body.dump already rejects invalid filename characters,
+        // but this is the second line and it costs nothing.
+        private static string SanitizeForFileName(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "unnamed";
+            var sb = new StringBuilder();
+            for (int i = 0; i < s.Length && i < 64; i++)
+            {
+                char c = s[i];
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                       || (c >= '0' && c <= '9') || c == '_' || c == '-';
+                sb.Append(ok ? c : '_');
+            }
+            string r = sb.ToString();
+            return r.Length == 0 ? "unnamed" : r;
+        }
+
+        // First place where the brace/bracket depth goes NEGATIVE, i.e. where a
+        // close outlives its open. That is the only condition that yields the
+        // "brace depth -N" message, so it localises the fault; a positive
+        // residual is a different bug and must not be reported as this one.
+        //
+        // Returns -1 when the depth never goes negative.
+        private static int FirstStructuralAnomaly(string text)
+        {
+            int depth = 0;
+            bool inStr = false;
+            bool esc = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (esc) { esc = false; continue; }
+                if (inStr && c == '\\') { esc = true; continue; }
+                if (c == '"') { inStr = !inStr; continue; }
+                if (inStr) continue;
+                if (c == '{' || c == '[') depth++;
+                else if (c == '}' || c == ']')
+                {
+                    depth--;
+                    if (depth < 0) return i;
+                }
+            }
+            return -1;
+        }
+
+        // A short window around an offset, with newlines and tabs escaped so it
+        // is legible in a single log line. Bounded, so a long line cannot flood
+        // the log.
+        private static string Excerpt(string text, int at, int radius = 90)
+        {
+            if (radius <= 0) radius = 90;
+            int lo = at - radius;
+            if (lo < 0) lo = 0;
+            int hi = at + radius;
+            if (hi > text.Length) hi = text.Length;
+            string window = text.Substring(lo, hi - lo);
+            var sb = new StringBuilder();
+            for (int i = 0; i < window.Length; i++)
+            {
+                char c = window[i];
+                if (c == '\n') sb.Append("\\n");
+                else if (c == '\r') sb.Append("\\r");
+                else if (c == '\t') sb.Append("\\t");
+                else sb.Append(c);
+            }
+            return "[" + lo + ".." + hi + "] \"" + sb + "\"";
+        }
 
         // Index of each bone's nearest ancestor that is also in the same bone
         // array, or -1.
