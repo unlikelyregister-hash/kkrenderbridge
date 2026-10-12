@@ -1,4 +1,4 @@
-// BodyDump - deterministic dump of the EVALUATED body surface from a live
+﻿// BodyDump - deterministic dump of the EVALUATED body surface from a live
 // Koikatsu character, for offline fitting experiments.
 //
 // Why this exists
@@ -42,7 +42,7 @@
 //   <game>/runtime_body_dump/out/<name>.json   (the frozen artifact)
 // so the response stays small enough to be an acknowledgement.
 //
-// Schema 2 (v0.2.0) - the pose
+// Schema 2 (v0.2.0, separator fixed in v0.2.1) - the pose
 // --------------------------------
 // v1 wrote the bind pose (smr.sharedMesh.bindposes) and the baked surface, but
 // not the transforms that produced the surface. That is enough to place the body
@@ -76,11 +76,11 @@ using BepInEx;
 
 namespace RuntimeBodyDumpNs
 {
-    [BepInPlugin("com.example.bodydump", "KkBodyDump", "0.2.0")]
+    [BepInPlugin("com.example.bodydump", "KkBodyDump", "0.2.1")]
     public class BodyDumpPlugin : BaseUnityPlugin
     {
         public const string GUID = "com.example.bodydump";
-        public const string Version = "0.2.0";
+        public const string Version = "0.2.1";
 
         private static BepInEx.Logging.ManualLogSource Log =
             BepInEx.Logging.Logger.CreateLogSource("KkBodyDump");
@@ -624,49 +624,73 @@ namespace RuntimeBodyDumpNs
                 if (i > 0) sb.Append(",");
                 sb.Append("\n   ").Append(JStr(bones[i].name));
             }
-            sb.Append("\n  ],\n");
-            sb.Append("  \"bindposes\": [");
+            sb.Append("\n  ]");
+            sb.Append(",\n  \"bindposes\": [");
             Matrix4x4[] bps = smr.sharedMesh.bindposes;
             for (int i = 0; i < bps.Length; i++)
             {
                 if (i > 0) sb.Append(",");
                 sb.Append("\n   ").Append(M4(bps[i]));
             }
-            sb.Append("\n  ],\n");
+            // The closing bracket and the separator are ONE decision, and it is
+            // made here rather than at the point of use.
+            //
+            // This array used to close with "\n  ],\n", which carried the comma
+            // separating it from the next key. Schema 2 added two arrays after
+            // it and the first began with its own ",", producing "],,"  and the
+            // malformed artifact reported as "brace depth -1" on the first
+            // v0.2.0 capture.
+            //
+            // Note what caught it and what did not. JsonDefect only walks
+            // braces, and a stray comma between a key and its value leaves the
+            // brace count perfectly balanced - so the plugin's PRIMARY gate
+            // passed a corrupt artifact. ElementSeparatorDefect, added in M11,
+            // is what rejected it. That guard has now earned its keep twice.
+            //
+            // The rule from here on: this close emits NO separator, and the next
+            // Append emits it exactly once.
+            sb.Append("\n  ]");
 
             // ---- schema 2: the current pose ---------------------------------
             // Same M4() serialisation as bindposes, on purpose: one matrix
             // convention in the file means one convention in the reader. Reading
             // translation from 3/7/11 here too; a reader that special-cased one
             // and not the other would silently place bones at the origin.
-            sb.Append("  \"bone_local_to_world\": [");
+            sb.Append(",\n  \"bone_local_to_world\": [");
             for (int i = 0; i < bones.Length; i++)
             {
                 if (i > 0) sb.Append(",");
                 sb.Append("\n   ").Append(M4(bones[i].localToWorldMatrix));
             }
-            sb.Append("\n  ],\n");
+            sb.Append("\n  ]");
 
             // Nearest-ancestor index within this bone list, -1 for a root. The
             // hierarchy is not needed to skin, but without it a consumer cannot
             // tell a genuine root from an unindexed entry, and "is this bone
             // attached" is exactly the question a pose-space check must answer.
-            sb.Append("  \"bone_parent_index\": [");
+            sb.Append(",\n  \"bone_parent_index\": [");
             int[] parents = ParentIndices(bones);
             for (int i = 0; i < parents.Length; i++)
             {
                 if (i > 0) sb.Append(",");
                 sb.Append("\n   ").Append(parents[i]);
             }
-            sb.Append("\n  ],\n");
+            sb.Append("\n  ]");
 
             // The contract, stated in the file rather than left to a reader's
             // assumptions. Every consumer of these numbers needs all of it: the
             // matrix order, where the translation lives, which space the result
             // lands in, and the exact product Unity evaluates.
-            sb.Append("  \"skeleton_contract\": {\n");
+            sb.Append(",\n  \"skeleton_contract\": {\n");
             sb.Append("   \"bone_matrix\": \"bone_local_to_world\",\n");
             sb.Append("   \"matrix_order\": \"column_major_unity\",\n");
+            // Declared, but note this is a LABEL and not an index recipe. The
+            // reader resolves it as m[4*row + col] == M[row][col], translation
+            // in the last column at 3/7/11. That resolution is pinned against
+            // Blender's own matrix maths in m11/blender_convention_check.py,
+            // because a string in a JSON file cannot execute and therefore
+            // cannot be trusted to be right on its own.
+            sb.Append("   \"array_indexing\": \"m[4*row + col] == M[row][col]\",\n");
             sb.Append("   \"translation_indices\": [3,7,11],\n");
             sb.Append("   \"bone_matrix_space\": \"unity_world\",\n");
             sb.Append("   \"units\": \"meters\",\n");
@@ -687,6 +711,8 @@ namespace RuntimeBodyDumpNs
             sb.Append("   \"skeleton_id_sha256\": ")
               .Append(JStr(SkeletonId(bones))).Append("\n");
             sb.Append("  }\n");
+            // No trailing comma: "skinning" is the LAST key of this object, and
+            // the document continues with more top-level keys.
             sb.Append(" },\n");
 
             Bounds b = baked.bounds;
